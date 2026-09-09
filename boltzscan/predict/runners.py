@@ -251,6 +251,18 @@ def _runtime_environment(python_exe, source_dir, source_package, model):
     return env
 
 
+def _python_module_available(python_exe, module, env):
+    """Return whether an optional module imports in the selected runtime."""
+    python_path = Path(python_exe).resolve()
+    probe = subprocess.call(
+        [str(python_path), "-c", f"import {module}"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return probe == 0
+
+
 def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None):
     if model not in _BOLTZ_MODELS:
         raise ValueError(f"Unsupported Boltz model: {model}")
@@ -269,6 +281,18 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
         python_exe, "BOLTZSCAN_BOLTZ_PYTHON", "boltz"
     )
     env = _runtime_environment(py, _BOLTZ_SRC, "boltz", model)
+    use_kernels = _python_module_available(py, "cuequivariance_ops_torch", env)
+    kernel_source = (
+        "cuequivariance_ops_torch"
+        if use_kernels
+        else "upstream_no_kernels_fallback"
+    )
+    if not use_kernels:
+        print(
+            "[predict:boltz] cuequivariance_ops_torch is unavailable; "
+            "using the upstream --no_kernels fallback",
+            file=sys.stderr,
+        )
     native_result_dir = Path(out_dir) / f"boltz_results_{Path(input_dir).stem}"
     _write_inference_parameters(
         native_result_dir,
@@ -289,6 +313,8 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
             "preprocessing_threads_source": "available_cpu_affinity",
             "num_workers": _BOLTZ_NUM_WORKERS,
             "num_workers_source": "boltzscan_internal_default",
+            "use_kernels": use_kernels,
+            "kernel_source": kernel_source,
             "override": False,
         },
     )
@@ -309,6 +335,8 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
                "--write_full_pae",
                "--preprocessing-threads", str(preprocessing_threads),
                "--num_workers", str(_BOLTZ_NUM_WORKERS)]
+        if not use_kernels:
+            cmd.append("--no_kernels")
         if seed is not None:
             cmd.extend(["--seed", str(seed)])
         if command_sampling_steps is not None:

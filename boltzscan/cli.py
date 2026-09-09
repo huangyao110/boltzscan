@@ -572,7 +572,13 @@ def _cmd_run(args):
             stage=args.stage,
             reuse=args.reuse,
         )
-    except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as exc:
+    except (
+        FileExistsError,
+        FileNotFoundError,
+        ModuleNotFoundError,
+        RuntimeError,
+        ValueError,
+    ) as exc:
         raise SystemExit(f"boltzscan run: {exc}") from None
     print(f"Run directory: {summary.out_dir}")
 

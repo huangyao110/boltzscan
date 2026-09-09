@@ -171,6 +171,48 @@ def test_boltz_prediction_layout_and_parameters(tmp_path, monkeypatch):
     assert calls[0][0][calls[0][0].index('--model') + 1] == 'boltz1_ode'
 
 
+@pytest.mark.parametrize(
+    ('ops_available', 'expected_source'),
+    [
+        (True, 'cuequivariance_ops_torch'),
+        (False, 'upstream_no_kernels_fallback'),
+    ],
+)
+def test_boltz_selects_kernel_or_upstream_fallback(
+    tmp_path, monkeypatch, ops_available, expected_source
+):
+    input_dir = tmp_path / 'inputs' / 'full'
+    input_dir.mkdir(parents=True)
+    output_root = tmp_path / 'run'
+    calls = []
+
+    monkeypatch.setattr(
+        runners, '_python_module_available',
+        lambda _python, _module, _env: ops_available,
+    )
+    monkeypatch.setattr(
+        runners.subprocess,
+        'run',
+        lambda cmd, **kwargs: calls.append((cmd, kwargs))
+        or SimpleNamespace(returncode=0),
+    )
+
+    assert runners.run_boltz(
+        input_dir,
+        output_root,
+        model='boltz2',
+        python_exe=sys.executable,
+    ) == 0
+
+    command = calls[0][0]
+    assert ('--no_kernels' in command) is (not ops_available)
+    metadata = json.loads(
+        (output_root / 'boltz_results_full' / 'inference_parameters.json').read_text()
+    )
+    assert metadata['parameters']['use_kernels'] is ops_available
+    assert metadata['parameters']['kernel_source'] == expected_source
+
+
 def test_boltz_receives_only_yaml_when_input_dir_contains_manifest(tmp_path, monkeypatch):
     input_dir = tmp_path / 'inputs' / 'crop20'
     input_dir.mkdir(parents=True)
