@@ -25,17 +25,14 @@ from boltzscan.pwmmap.pfam import (
 
 
 ARCHIVE_ROOT = '_refs'
-DEFAULT_REFERENCE_RELEASE = '2026-08-08'
+DEFAULT_REFERENCE_RELEASE = '2026-12-01'
 DEFAULT_REFERENCE_RELEASE_URL = (
     'https://github.com/huangyao110/boltzscan/releases/download/'
-    'pwm-refs-2026-08-08/boltzscan_pwm_refs_20260808.tar.gz'
+    'v1.2.0/boltzscan_pwm_refs_20261201.tar.gz'
 )
-DEFAULT_REFERENCE_RELEASE_CHECKSUM_URL = (
-    'https://github.com/huangyao110/boltzscan/releases/download/'
-    'pwm-refs-2026-08-08/boltzscan_pwm_refs_20260808.tar.gz.sha256'
-)
+DEFAULT_REFERENCE_RELEASE_CHECKSUM_URL = DEFAULT_REFERENCE_RELEASE_URL + '.sha256'
 DEFAULT_REFERENCE_RELEASE_SHA256 = (
-    'be71be84ff7467d2c5d2e00c3d4aa108e821a056da4dc333d446db442417eae5'
+    '0288469374e8ac70977e535814f5679f0aeb6ec9a0ae0d17b17da1beea9f17b6'
 )
 DOWNLOAD_TIMEOUT_SECONDS = 30
 REQUIRED_FILES = (
@@ -46,6 +43,13 @@ REQUIRED_FILES = (
     'motif_clusters.tsv',
     f'pfam/{RUNTIME_PFAM_NAME}',
     f'pfam/{RUNTIME_PFAM_MANIFEST}',
+)
+OPTIONAL_PROVENANCE_FILES = (
+    'source_attribution.md',
+    'public_pwm_catalog.tsv',
+    'public_import_summary.tsv',
+    'public_dbd_coordinates.tsv',
+    'huo_maize_dbd_audit.tsv',
 )
 
 
@@ -118,7 +122,7 @@ def validate_runtime_store(refs_dir):
 def _release_manifest(refs_dir, counts):
     refs_dir = Path(refs_dir)
     build_manifest = json.loads((refs_dir / 'build_manifest.json').read_text())
-    return {
+    manifest = {
         'schema_version': 1,
         'artifact': 'boltzscan-pwm-reference-runtime',
         'created_at_utc': datetime.now(timezone.utc).isoformat(),
@@ -145,6 +149,18 @@ def _release_manifest(refs_dir, counts):
             for name in REQUIRED_FILES
         },
     }
+    provenance = {
+        name: _sha256(refs_dir / name)
+        for name in OPTIONAL_PROVENANCE_FILES
+        if (refs_dir / name).is_file()
+    }
+    if provenance:
+        manifest['provenance_sha256'] = provenance
+    if 'source_attribution.md' in provenance:
+        manifest['source_notice'] = (
+            'See source_attribution.md for upstream sources, attribution, and reuse terms.'
+        )
+    return manifest
 
 
 def _normalise_tar_info(info):
@@ -160,9 +176,10 @@ def pack_reference_store(refs_dir, archive):
     refs_dir = Path(refs_dir)
     archive = Path(archive)
     counts = validate_runtime_store(refs_dir)
+    manifest = _release_manifest(refs_dir, counts)
     release_manifest = refs_dir / 'release_manifest.json'
     release_manifest.write_text(
-        json.dumps(_release_manifest(refs_dir, counts), indent=2) + '\n'
+        json.dumps(manifest, indent=2) + '\n'
     )
 
     archive.parent.mkdir(parents=True, exist_ok=True)
@@ -175,7 +192,8 @@ def pack_reference_store(refs_dir, archive):
         temporary_archive = Path(handle.name)
     try:
         with tarfile.open(temporary_archive, 'w:gz', compresslevel=6) as tar:
-            for name in (*REQUIRED_FILES, 'release_manifest.json'):
+            for name in (*REQUIRED_FILES, 'release_manifest.json',
+                         *manifest.get('provenance_sha256', {})):
                 tar.add(
                     refs_dir / name,
                     arcname=f'{ARCHIVE_ROOT}/{name}',

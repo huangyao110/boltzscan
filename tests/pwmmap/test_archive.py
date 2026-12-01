@@ -41,6 +41,8 @@ def _runtime_store(tmp_path):
 
 def test_pack_and_install_runtime_reference_store(tmp_path):
     source = _runtime_store(tmp_path)
+    provenance = 'motif_id\tsource\nM1\ttest\n'
+    (source / 'public_pwm_catalog.tsv').write_text(provenance)
     archive = tmp_path / 'release' / 'boltzscan_pwm_refs.tar.gz'
 
     packed = pack_reference_store(source, archive)
@@ -62,6 +64,7 @@ def test_pack_and_install_runtime_reference_store(tmp_path):
     assert validate_runtime_store(installed.refs_dir)['n_dbd_rows'] == 1
     assert (installed.refs_dir / 'motif_store' / 'meme' / 'M1.meme').is_file()
     assert (installed.refs_dir / 'pfam' / 'plant_tf_pfam.hmm').is_file()
+    assert (installed.refs_dir / 'public_pwm_catalog.tsv').read_text() == provenance
     assert installed.n_pfam_profiles == len(required_pfam_accessions())
     assert any(message.startswith('Archive copied:') for message in progress)
     assert 'SHA256 verified.' in progress

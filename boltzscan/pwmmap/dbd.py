@@ -32,8 +32,9 @@ def _base_acc(a):
     return a.split(".")[0]
 
 
-def parse_domtbl_dbds(domtbl_path):
+def parse_domtbl_dbds(domtbl_path, *, dbd_extensions=()):
     """Return [(tf_id, pfam_acc, env_from, env_to)] for DBD Pfam hits only."""
+    allowed = DBD_ACCS.union(dbd_extensions)
     out = []
     with open(domtbl_path) as f:
         for ln in f:
@@ -41,7 +42,7 @@ def parse_domtbl_dbds(domtbl_path):
                 continue
             c = ln.split()
             acc = _base_acc(c[4])
-            if acc not in DBD_ACCS:
+            if acc not in allowed:
                 continue
             out.append((c[0], acc, int(c[19]), int(c[20])))
     return out
@@ -88,14 +89,15 @@ def _run_hmmsearch(proteins, pfam, domtbl, cpu):
     subprocess.run(cmd, check=True)
 
 
-def extract_dbds(proteins_fasta, domtbl=None, pfam=DEFAULT_PFAM, cpu=8, work_dir=None):
+def extract_dbds(proteins_fasta, domtbl=None, pfam=DEFAULT_PFAM, cpu=8, work_dir=None,
+                 *, dbd_extensions=()):
     proteins_fasta = Path(proteins_fasta)
     if domtbl is None:
         work_dir = Path(work_dir) if work_dir else proteins_fasta.parent
         domtbl = work_dir / "pfam.domtbl"
         if not domtbl.exists():
             _run_hmmsearch(proteins_fasta, Path(pfam), domtbl, cpu)
-    rows = parse_domtbl_dbds(domtbl)
+    rows = parse_domtbl_dbds(domtbl, dbd_extensions=dbd_extensions)
     seqs = {r.id: str(r.seq) for r in SeqIO.parse(str(proteins_fasta), "fasta")}
     recs = []
     for tf_id, acc, a, b in rows:

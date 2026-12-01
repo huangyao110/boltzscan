@@ -9,7 +9,7 @@ from boltzscan.pwmmap import dbd, align
 from boltzscan.pwmmap.refs import load_ref_store, load_ref_index
 from boltzscan.pwmmap.thresholds import cutoff_for
 from boltzscan.pwmmap.cluster import load_clusters
-from boltzscan.pwmmap.pfam import resolve_runtime_pfam, sha256_file
+from boltzscan.pwmmap.pfam import reference_dbd_extensions, resolve_runtime_pfam, sha256_file
 
 
 @dataclass
@@ -49,7 +49,11 @@ def map_species(species_fasta, out_dir, refs_dir="data/pwms/_refs", domtbl=None,
                 "`--no-pwm-cluster` to explicitly use all unclustered PWMs.")
     bp, mk = align.resolve_blast_bins(blastp, makeblastdb)
 
-    recs = dbd.extract_dbds(species_fasta, domtbl=domtbl, pfam=pfam, cpu=cpu, work_dir=out_dir)
+    extensions = reference_dbd_extensions(refs_dir)
+    recs = dbd.extract_dbds(
+        species_fasta, domtbl=domtbl, pfam=pfam, cpu=cpu, work_dir=out_dir,
+        dbd_extensions=extensions,
+    )
     sp_dbd_fa = out_dir/"species_dbd.fasta"
     dbd.write_dbd_fasta(recs, sp_dbd_fa)
     n_species_tfs = len({r.tf_id for r in recs})
@@ -108,6 +112,7 @@ def map_species(species_fasta, out_dir, refs_dir="data/pwms/_refs", domtbl=None,
         "reference_dir": str(refs_dir.resolve()),
         "pfam_hmm": str(pfam),
         "pfam_sha256": sha256_file(pfam),
+        "dbd_extensions": sorted(extensions),
         "pwm_clustered": bool(collapse_clusters),
         "cluster_map": (
             str((Path(refs_dir) / "motif_clusters.tsv").resolve())

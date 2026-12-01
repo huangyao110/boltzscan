@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -83,6 +84,23 @@ def _profile_accessions(path: str | Path) -> tuple[str, ...]:
     return tuple(accessions)
 
 
+def _validated_extensions(accessions) -> frozenset[str]:
+    if not isinstance(accessions, (list, tuple, set, frozenset)) or any(
+        not isinstance(acc, str) or not re.fullmatch(r"PF\d{5}", acc)
+        for acc in accessions
+    ):
+        raise ValueError("Invalid extended DBD Pfam accessions")
+    return frozenset(accessions)
+
+
+def reference_dbd_extensions(refs_dir: str | Path) -> frozenset[str]:
+    """Read the additional query DBD accessions declared by a reference store."""
+    _, manifest = runtime_pfam_paths(refs_dir)
+    if not manifest.is_file():
+        return frozenset()
+    return _validated_extensions(json.loads(manifest.read_text()).get("dbd_extensions", []))
+
+
 def validate_runtime_pfam(
     hmm: str | Path,
     manifest: str | Path | None = None,
@@ -91,9 +109,20 @@ def validate_runtime_pfam(
     hmm = Path(hmm)
     if not hmm.is_file():
         raise FileNotFoundError(f"BoltzScan Pfam HMM not found: {hmm}")
+    manifest_path = Path(manifest) if manifest is not None else hmm.with_name(
+        RUNTIME_PFAM_MANIFEST
+    )
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"BoltzScan Pfam manifest not found: {manifest_path}")
+    try:
+        metadata = json.loads(manifest_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid BoltzScan Pfam manifest: {manifest_path}") from exc
     accessions = _profile_accessions(hmm)
     observed = set(accessions)
-    required = set(required_pfam_accessions())
+    required = required_pfam_accessions() | _validated_extensions(
+        metadata.get("dbd_extensions", [])
+    )
     missing = sorted(required - observed)
     extra = sorted(observed - required)
     duplicates = sorted(acc for acc, count in Counter(accessions).items() if count > 1)
@@ -110,15 +139,6 @@ def validate_runtime_pfam(
         )
 
     digest = sha256_file(hmm)
-    manifest_path = Path(manifest) if manifest is not None else hmm.with_name(
-        RUNTIME_PFAM_MANIFEST
-    )
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"BoltzScan Pfam manifest not found: {manifest_path}")
-    try:
-        metadata = json.loads(manifest_path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid BoltzScan Pfam manifest: {manifest_path}") from exc
     subset = metadata.get("subset", {})
     if metadata.get("schema_version") != 1:
         raise ValueError(f"Unsupported BoltzScan Pfam manifest: {manifest_path}")
@@ -142,8 +162,10 @@ def validate_runtime_pfam(
 def extract_runtime_pfam(
     source_pfam: str | Path,
     destination_dir: str | Path,
+    *,
+    dbd_extensions=(),
 ) -> RuntimePfamSummary:
-    """Extract the exact plant-TF rule profiles from a full Pfam-A library."""
+    """Extract rule profiles and explicitly requested reference DBD extensions."""
     source_pfam = Path(source_pfam)
     if not source_pfam.is_file():
         raise FileNotFoundError(f"Full Pfam-A HMM not found: {source_pfam}")
@@ -151,7 +173,8 @@ def extract_runtime_pfam(
     destination_dir.mkdir(parents=True, exist_ok=True)
     output = destination_dir / RUNTIME_PFAM_NAME
     manifest = destination_dir / RUNTIME_PFAM_MANIFEST
-    required = set(required_pfam_accessions())
+    extensions = _validated_extensions(dbd_extensions)
+    required = required_pfam_accessions() | extensions
     selected = set()
     total_profiles = 0
     first_profile_date = None
@@ -231,6 +254,8 @@ def extract_runtime_pfam(
         "license": "Pfam data are distributed under CC0.",
         "upstream": "https://ftp.ebi.ac.uk/pub/databases/Pfam/",
     }
+    if extensions:
+        metadata["dbd_extensions"] = sorted(extensions)
     manifest.write_text(json.dumps(metadata, indent=2) + "\n")
     manifest.chmod(0o644)
     return validate_runtime_pfam(output, manifest)

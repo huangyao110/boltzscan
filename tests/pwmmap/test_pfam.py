@@ -5,6 +5,7 @@ import pytest
 from boltzscan.pwmmap.pfam import (
     extract_runtime_pfam,
     packaged_runtime_pfam_paths,
+    reference_dbd_extensions,
     required_pfam_accessions,
     resolve_runtime_pfam,
     runtime_pfam_paths,
@@ -47,3 +48,16 @@ def test_packaged_runtime_library_is_complete():
 
     assert summary.n_profiles == 70
     assert summary.size_bytes < 4 * 1024 * 1024
+
+
+def test_extended_reference_resolves_its_declared_profiles(tmp_path):
+    required = sorted(required_pfam_accessions())
+    source = tmp_path / 'full.hmm'
+    source.write_text(_full_pfam_text([*required, 'PF00250', 'PF99999']))
+    refs = tmp_path / 'refs'
+
+    summary = extract_runtime_pfam(source, refs / 'pfam', dbd_extensions=('PF00250',))
+
+    assert summary.n_profiles == len(required) + 1
+    assert reference_dbd_extensions(refs) == {'PF00250'}
+    assert resolve_runtime_pfam(refs) == summary.hmm.resolve()

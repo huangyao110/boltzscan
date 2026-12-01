@@ -106,24 +106,24 @@ downloads the built-in GitHub Release asset, verifies its fixed SHA256, and
 installs it at `data/pwms/_refs`. There is no separate manual `wget` step. If
 that directory already contains a reference store, add `--replace`; the old
 store is moved to a timestamped backup. Developers can override both `--url`
-and `--sha256` to test another release. The install includes a pinned
-70-profile plant-TF Pfam subset, so `find-tf`, `map-pwm`, and `run` work without
-a separate Pfam download after `doctor --fix` has installed HMMER.
+and `--sha256` to test another release. The 2026-12-01 release contains 19,442
+scan-ready PWMs, including 15,757 with a DBD index, and 86 Pfam profiles. It
+includes the runtime HMM needed by `find-tf`, `map-pwm`, and `run` after
+`doctor --fix` has installed HMMER. See the [PWM source and reuse notes](experiments/pwm_reference/SOURCES.md).
 
 For proxied networks, the downloader first uses `BOLTZSCAN_HTTPS_PROXY`, then
 the shell proxy variables, and finally the GNOME desktop manual proxy setting.
 For example, an explicit override is
 `BOLTZSCAN_HTTPS_PROXY=http://127.0.0.1:7897 boltzscan install-pwm-refs`.
 
-The release is mirrored from the maintainer's Google Drive by the verified
-`publish-pwm-refs.yml` workflow, so end users do not depend on Google Drive's
-download host. If GitHub is unavailable, download the archive in a browser and
-install it locally with:
+The [GitHub release](https://github.com/huangyao110/boltzscan/releases/tag/v1.2.0)
+provides the PWM archive, its SHA256 file, and the BoltzScan Python packages.
+To install a previously downloaded copy of the PWM archive, use this command.
 
 ```bash
 boltzscan install-pwm-refs \
-  --url /path/to/boltzscan_pwm_refs_20260808.tar.gz \
-  --sha256 be71be84ff7467d2c5d2e00c3d4aa108e821a056da4dc333d446db442417eae5 \
+  --url /path/to/boltzscan_pwm_refs_20261201.tar.gz \
+  --sha256 0288469374e8ac70977e535814f5679f0aeb6ec9a0ae0d17b17da1beea9f17b6 \
   --refs /path/to/_refs
 ```
 
@@ -170,16 +170,15 @@ compact HMM with the PWM release.
 
 The runtime archive contains `ref_dbd.fasta`, `ref_index.tsv`,
 `ref_proteins.fasta`, `motif_clusters.tsv`, `motif_store/{txt,meme}`, and build
-and release manifests, plus `pfam/plant_tf_pfam.hmm` and its manifest. It
-excludes raw download caches, logs, Pfam domtblout, the complete Pfam-A library,
-and Tomtom work files. Upload the archive and checksum separately, then update
-the built-in release URL and SHA256 constants in
+and release manifests, plus `pfam/plant_tf_pfam.hmm` and its manifest. The
+expanded release also includes the source attribution, import catalog, source
+counts, DBD coordinate table, and maize DBD audit. Upload the archive and
+checksum separately, then update the built-in release URL and SHA256 constants in
 `boltzscan/pwmmap/archive.py`.
 
-Before publishing a combined CIS-BP/JASPAR artifact publicly, confirm the
-applicable redistribution terms and retain source attribution. JASPAR states
-that its data are CC BY 4.0; the release manifest intentionally records all
-source endpoints and this redistribution notice.
+The [PWM source and reuse notes](experiments/pwm_reference/SOURCES.md) record
+upstream citations and reuse terms for the expanded release. The footprintDB
+contribution is covered by CC BY-NC-SA 4.0.
 
 ## Primary TF–DNA workflow
 
@@ -259,8 +258,20 @@ boltzscan msa --fasta tf_proteins.fasta --output msa
 ```
 
 For each FASTA record this writes `msa/<protein_id>/0.a3m`. Existing matching
-A3M files are reused. Use `--jobs` only
-when concurrent server requests are appropriate.
+A3M files are reused. Protenix is tried first; if it has not completed within
+10 minutes, or its requests/job fail, BoltzScan switches once to
+`https://api.colabfold.com`. ColabFold's UniRef and environmental alignments are
+merged into the same `0.a3m` format, retaining insertions and one query row.
+The query sequence and alignment widths are checked before publishing the file.
+Status changes, minute-by-minute progress, and the selected server are logged.
+
+Set `BOLTZSCAN_MSA_FALLBACK_AFTER` to change the Protenix time allowance in
+seconds (default: `600`). ColabFold has a two-hour time limit. To use ColabFold
+directly, pass `--server-url https://api.colabfold.com` to `msa`, or set
+`BOLTZSCAN_MSA_SERVER_URL=https://api.colabfold.com` before `boltzscan run`.
+Automatic failover applies only to the public Protenix endpoint; custom servers
+are not redirected to another provider. Use `--jobs` only when concurrent
+server requests are appropriate.
 
 The lower-level `fimo2yaml` command converts the de-duplicated FIMO model table
 to full-length inputs:
@@ -398,6 +409,31 @@ corresponding `crop20_*` files. The interface-localizer predictions are never
 treated as promoter candidates. Exact dsDNA on different promoters remains as
 separate rows in the promoter-level table.
 
+To independently refold the strongest model inputs with ESMFold2, use the
+model-input score CSV directly:
+
+```bash
+boltzscan refold-topk \
+  --input RUN/results/full_model_input_ipsae.csv.gz \
+  --top-k 20
+```
+
+The command selects the top `k` finite ipSAE scores **within each TF**, with
+`model_id` breaking ties. It generates full-length TF–dsDNA YAMLs from the CSV,
+uses ESMFold2 without MSA by default, and writes the result to
+`RUN/results/full_model_input_ipsae_refold_top20.csv.gz`. Use `--msa-dir RUN/msa`
+to supply existing per-TF `0.a3m` alignments. All nine score columns use the
+`esmfold2_` prefix (for example, `ipsae` becomes `esmfold2_ipsae` and
+`boltz_iptm` becomes `esmfold2_iptm`); input metadata columns retain their names.
+Native predictions and selected
+inputs remain under `RUN/refold_topk/`; `RUN/refold-topk.log` uses the same
+command-log format as other BoltzScan commands. Failed or incomplete refolds
+do not replace the published CSV. Repeating the same selection resumes
+completed ESMFold2 predictions. As with `predict`, set
+`BOLTZSCAN_ESMFOLD_PYTHON`, `BOLTZSCAN_ESMFOLD2_WEIGHTS`, and
+`BOLTZSCAN_ESMC_WEIGHTS` when using a separate inference environment or local
+weights.
+
 ## Lower-level commands
 
 `boltzscan run` is the recommended path for a new TF–DNA experiment. The
@@ -413,6 +449,7 @@ boltzscan fimo-scan --help         # write the three FIMO scan tables
 boltzscan fimo2yaml --help         # model-level FIMO table to full-length YAMLs
 boltzscan find-interface --help    # infer one interface per TF and crop all candidates
 boltzscan predict --help           # predict a directory of prepared YAMLs
+boltzscan refold-topk --help       # refold each TF's top-k model inputs
 boltzscan wash --help              # publish native predictions as soft/hard views
 boltzscan ipsae --help             # score existing prediction outputs
 ```

@@ -21,7 +21,7 @@ from boltzscan.predict.runners import PREDICTION_MODELS, available_cpu_count
 from boltzscan.utils.boltz_input import write_fimo_model_yamls
 
 __author__ = 'HuangYao'
-__date__ = '2026-08-08'
+__date__ = '2026-12-01'
 
 BOLTZSCAN_BANNER = r"""
 ####    ###   #      #####  #####   ####   ####   ###   #   #
@@ -149,6 +149,34 @@ def _build_parser():
         help='Workflow stage to run (default: all)')
     p.add_argument('--resume', dest='reuse', action='store_true',
         help='Resume prepare from compatible PWM and raw FIMO outputs already in RUN')
+
+    p = sub_parsers.add_parser(
+        'refold-topk',
+        help='Refold each TF\'s top-k ipSAE model inputs with ESMFold2',
+        description=(
+            'Read a model-input ipSAE CSV, choose the highest-scoring k model IDs '
+            'separately for every TF, predict them with ESMFold2, and write a '
+            'gzip CSV with esmfold2_ score prefixes beside the input. This command does not run '
+            'the TF-DNA pipeline. ESMFold2 uses no MSA unless --msa-dir is given.'
+        ),
+        epilog=(
+            'Example:\n'
+            '  boltzscan refold-topk --input RUN/results/full_model_input_ipsae.csv.gz '
+            '--top-k 20'
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument('-i', '--input', required=True,
+        help='Existing full_model_input_ipsae.csv.gz or another model-input ipSAE CSV')
+    p.add_argument('-k', '--top-k', type=int, default=20,
+        help='Number of highest-ipSAE model inputs to refold per TF (default: 20)')
+    p.add_argument('--seed', type=int, default=None,
+        help='Optional ESMFold2 random seed (default: model native behavior)')
+    p.add_argument('-p', '--processes', type=int, default=1,
+        help='Concurrent ipSAE calculations after folding (default: 1)')
+    p.add_argument('--msa-dir', default=None,
+        help='Optional RUN/msa directory containing one <TF>/0.a3m per TF')
+
     p = sub_parsers.add_parser(
         'wash',
         help='Publish native Boltz/ESMFold2 outputs in the shared method-named layout',
@@ -185,7 +213,7 @@ def _build_parser():
     p.add_argument('-j', '--jobs', dest='jobs', type=int, default=1,
         help='Concurrent server requests (default: 1)')
     p.add_argument('--server-url', default=None,
-        help='MSA service base URL (default: Protenix server or BOLTZSCAN_MSA_SERVER_URL)')
+        help='MSA service URL (default: Protenix with ColabFold failover, or BOLTZSCAN_MSA_SERVER_URL)')
 
     # promoter
     p = sub_parsers.add_parser(
@@ -477,6 +505,13 @@ Main outputs:
         help='Run directory containing scan/, <model>_prediction/, and results/')
     p.add_argument('-m', '--model', choices=PREDICTION_MODELS, default=None,
         help='Prediction model (default: auto-detect the only model in RUN)')
+
+    p = sub_parsers.add_parser('report', help='Create a standalone HTML report for one TF')
+    p.add_argument('-r', '--run', required=True, help='Completed BoltzScan run directory')
+    p.add_argument('--tf', required=True, help='TF identifier as it appears in tf_name')
+    p.add_argument('-o', '--output', default=None, help='HTML output path (default: RUN/reports/TF.html)')
+    p.add_argument('--arm', default='auto', help='Structural arm: auto, full, crop20, etc. (default: auto)')
+    p.add_argument('--promoters', default=None, help='Promoter FASTA with BoltzScan genomic metadata headers')
 
     # txt2meme
     p = sub_parsers.add_parser(
@@ -873,6 +908,33 @@ def _cmd_ipsae(args):
         raise SystemExit(f'boltzscan ipsae: {exc}') from None
 
 
+def _cmd_refold_topk(args):
+    from boltzscan.refold import refold_topk
+
+    try:
+        refold_topk(
+            args.input,
+            top_k=args.top_k,
+            seed=args.seed,
+            processes=args.processes,
+            msa_dir=args.msa_dir,
+        )
+    except (FileNotFoundError, FileExistsError, ModuleNotFoundError,
+            OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(f'boltzscan refold-topk: {exc}') from None
+
+
+def _cmd_report(args):
+    from boltzscan.report import write_tf_report
+    try:
+        output = write_tf_report(
+            args.run, args.tf, args.output, arm=args.arm, promoters=args.promoters
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        raise SystemExit(f'boltzscan report: {exc}') from None
+    print(f'Report written: {output}')
+
+
 def _cmd_txt2meme(args):
     from boltzscan.utils.io_utils import calculate_fasta_background, txt_to_meme
 
@@ -948,6 +1010,8 @@ _DISPATCH = {
     'map-pwm': _cmd_map_pwm,
     'predict': _cmd_predict,
     'ipsae': _cmd_ipsae,
+    'refold-topk': _cmd_refold_topk,
+    'report': _cmd_report,
     'txt2meme': _cmd_txt2meme,
     'valid': _cmd_valid,
 }
@@ -1000,6 +1064,10 @@ def _command_log_path(args):
         return output.parent / 'promoter.log'
     if command == 'ipsae':
         return Path(args.run) / 'ipsae.log'
+    if command == 'refold-topk':
+        source = Path(args.input)
+        root = source.parent.parent if source.parent.name == 'results' else source.parent
+        return root / 'refold-topk.log'
     if command == 'valid':
         if getattr(args, 'output', None) is None:
             return Path(args.res_dir) / f'{command}.log'

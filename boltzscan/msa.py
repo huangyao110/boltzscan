@@ -1,14 +1,16 @@
-"""Minimal client for the Protenix-compatible remote MSA service.
+"""Remote MSA client with Protenix-to-ColabFold failover.
 
 This module intentionally implements only the HTTP workflow needed by
 BoltzScan: submit one protein sequence, wait for completion, and retain the
-returned ``0.a3m``.  It does not import or execute Protenix.
+result as ``0.a3m``. It does not import or execute either prediction package.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import io
+import math
 import os
 from pathlib import Path
 import re
@@ -16,6 +18,7 @@ import shutil
 import tarfile
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from Bio import SeqIO
 import requests
@@ -23,12 +26,18 @@ import requests
 from boltzscan import __version__
 
 
-DEFAULT_MSA_SERVER_URL = os.environ.get(
-    "BOLTZSCAN_MSA_SERVER_URL", "https://protenix-server.com/api/msa"
-)
+PROTENIX_MSA_SERVER_URL = "https://protenix-server.com/api/msa"
+COLABFOLD_MSA_SERVER_URL = "https://api.colabfold.com"
+DEFAULT_MSA_SERVER_URL = os.environ.get("BOLTZSCAN_MSA_SERVER_URL", PROTENIX_MSA_SERVER_URL)
+_JOB_TIMEOUT = 2 * 60 * 60
+_COLABFOLD_A3M_FILES = ("uniref.a3m", "bfd.mgnify30.metaeuk30.smag30.a3m")
 _PROTEIN_ALPHABET = frozenset("ARNDCEQGHILKMFPSTWYVXJBZOU")
 _PENDING_STATUSES = frozenset({"UNKNOWN", "RUNNING", "PENDING"})
 _SUBMIT_AGAIN_STATUSES = frozenset({"UNKNOWN", "RATELIMIT"})
+
+
+class _MsaServiceError(RuntimeError):
+    """A remote service failed or exhausted its allotted time."""
 
 
 @dataclass(frozen=True)
@@ -187,11 +196,31 @@ def crop_a3m_file(a3m_file, out_path, interval=None):
     return out_path
 
 
-def _request_json(session, method, url, **kwargs):
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _MsaServiceError("MSA service time limit exceeded")
+    return remaining
+
+
+def _request_timeout(deadline, read_timeout=120):
+    if deadline is None:
+        return (10, read_timeout)
+    remaining = _remaining(deadline)
+    return (min(10, remaining / 2), min(read_timeout, remaining / 2))
+
+
+def _sleep(seconds, deadline):
+    time.sleep(min(seconds, _remaining(deadline)) if deadline is not None else seconds)
+
+
+def _request_json(session, method, url, *, deadline=None, **kwargs):
     last_error = None
     for attempt in range(5):
         try:
-            response = session.request(method, url, **kwargs)
+            response = session.request(
+                method, url, timeout=_request_timeout(deadline), **kwargs
+            )
             response.raise_for_status()
             result = response.json()
             if not isinstance(result, dict):
@@ -200,58 +229,104 @@ def _request_json(session, method, url, **kwargs):
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
             if attempt < 4:
-                time.sleep(min(2 ** attempt, 10))
-    raise RuntimeError(f"MSA server request failed: {last_error}") from None
+                _sleep(min(2 ** attempt, 10), deadline)
+    raise _MsaServiceError(f"MSA server request failed: {last_error}") from None
 
 
-def _submit(session, server_url: str, sequence: str) -> tuple[str, dict]:
-    payload = {"q": f">query_0\n{sequence}\n", "mode": "env", "email": ""}
+def _submit(session, server_url: str, sequence: str, *, deadline=None) -> tuple[str, dict]:
+    # ColabFold's result blocks are indexed by numeric query identifiers.
+    query_id = "101" if urlsplit(server_url).hostname == "api.colabfold.com" else "query_0"
+    payload = {"q": f">{query_id}\n{sequence}\n", "mode": "env", "email": ""}
     for attempt in range(6):
         result = _request_json(
             session,
             "POST",
             f"{server_url}/ticket/msa",
             data=payload,
-            timeout=(10, 120),
+            deadline=deadline,
         )
         status = str(result.get("status", "ERROR")).upper()
         if status not in _SUBMIT_AGAIN_STATUSES:
             if status == "MAINTENANCE":
-                raise RuntimeError("MSA server is under maintenance; please try again later")
+                raise _MsaServiceError("MSA server is under maintenance")
             if status == "ERROR":
-                raise RuntimeError(
+                raise _MsaServiceError(
                     "MSA server rejected the job; check the protein sequence or try later"
                 )
             job_id = result.get("id")
             if not job_id:
-                raise RuntimeError(f"MSA server returned no job id (status={status})")
+                raise _MsaServiceError(f"MSA server returned no job id (status={status})")
             return str(job_id), result
         if attempt < 5:
-            time.sleep(10)
-    raise RuntimeError(f"MSA server remained unavailable (status={status})")
+            _sleep(10, deadline)
+    raise _MsaServiceError(f"MSA server remained unavailable (status={status})")
 
 
-def _wait_for_completion(session, server_url: str, job_id: str, result: dict):
-    deadline = time.monotonic() + 2 * 60 * 60
+def _wait_for_completion(session, server_url: str, job_id: str, result: dict,
+                         *, deadline=None):
+    started = time.monotonic()
+    deadline = deadline if deadline is not None else started + _JOB_TIMEOUT
     status = str(result.get("status", "UNKNOWN")).upper()
+    logged_status, logged_at = None, started
     while status in _PENDING_STATUSES:
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"MSA server job timed out after 2 hours: {job_id}")
-        time.sleep(10)
+        now = time.monotonic()
+        if status != logged_status or now - logged_at >= 60:
+            print(f"MSA {server_url}: job {job_id} {status}; waited {now - started:.0f}s", flush=True)
+            logged_status, logged_at = status, now
+        _sleep(10, deadline)
         result = _request_json(
             session,
             "GET",
             f"{server_url}/ticket/{job_id}",
-            timeout=(10, 120),
+            deadline=deadline,
         )
         status = str(result.get("status", "ERROR")).upper()
     if status == "MAINTENANCE":
-        raise RuntimeError("MSA server is under maintenance; please try again later")
+        raise _MsaServiceError("MSA server is under maintenance")
     if status != "COMPLETE":
-        raise RuntimeError(f"MSA server job failed: {job_id} (status={status})")
+        raise _MsaServiceError(f"MSA server job failed: {job_id} (status={status})")
 
 
-def _download_a3m(session, server_url: str, job_id: str, output: Path):
+def _validate_a3m(path, sequence):
+    if read_a3m_query(path) != sequence:
+        raise _MsaServiceError("Downloaded MSA query does not match the input protein")
+    with path.open() as handle:
+        records = SeqIO.parse(handle, "fasta")
+        first = next(records)
+        width = sum(not char.islower() for char in str(first.seq))
+        for record in records:
+            aligned = str(record.seq)
+            if sum(not char.islower() for char in aligned) != width:
+                raise _MsaServiceError(f"MSA alignment width mismatch for {record.id}")
+
+
+def _merge_colabfold_a3m(archive, members, destination):
+    query_alignment = None
+    for name in _COLABFOLD_A3M_FILES:
+        matches = [member for member in members if Path(member.name).name == name]
+        if len(matches) != 1:
+            raise _MsaServiceError(f"ColabFold archive must contain exactly one {name}")
+        with archive.extractfile(matches[0]) as source:
+            blocks = [block for block in source.read().decode('utf-8').split('\x00') if block.strip()]
+        if len(blocks) != 1:
+            raise _MsaServiceError(f"Expected one query block in ColabFold {name}")
+        records = SeqIO.parse(io.StringIO(blocks[0]), "fasta")
+        first = next(records, None)
+        if first is None:
+            raise _MsaServiceError(f"No query sequence in ColabFold {name}")
+        aligned = str(first.seq)
+        if query_alignment is None:
+            query_alignment = aligned
+            destination.write(f">query_0\n{aligned}\n".encode())
+        elif aligned != query_alignment:
+            raise _MsaServiceError("ColabFold source MSAs have different query sequences")
+        # Preserve lowercase insertions and gaps; emit the shared query once.
+        for record in records:
+            destination.write(f">{record.description}\n{record.seq}\n".encode())
+
+
+def _download_a3m(session, server_url: str, job_id: str, output: Path,
+                  *, sequence: str, deadline=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     archive_path = None
     staged_path = None
@@ -263,36 +338,47 @@ def _download_a3m(session, server_url: str, job_id: str, output: Path):
             response = session.get(
                 f"{server_url}/result/download/{job_id}",
                 stream=True,
-                timeout=(10, 300),
+                timeout=_request_timeout(deadline, 300),
             )
             response.raise_for_status()
             for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if deadline is not None:
+                    _remaining(deadline)
                 if chunk:
                     archive.write(chunk)
 
         with tarfile.open(archive_path, "r:gz") as tar:
-            members = [
-                member for member in tar.getmembers()
-                if member.isfile() and Path(member.name).name == "0.a3m"
-            ]
-            if len(members) != 1:
-                raise RuntimeError(
-                    f"MSA result archive contains {len(members)} files named 0.a3m"
-                )
-            source = tar.extractfile(members[0])
-            if source is None:
-                raise RuntimeError("Cannot read 0.a3m from MSA result archive")
+            members = [member for member in tar.getmembers() if member.isfile()]
+            ready = [member for member in members if Path(member.name).name == "0.a3m"]
             with tempfile.NamedTemporaryFile(
                 prefix=".0_", suffix=".a3m", dir=output.parent, delete=False
             ) as staged:
                 staged_path = Path(staged.name)
-                shutil.copyfileobj(source, staged)
+                if len(ready) == 1:
+                    with tar.extractfile(ready[0]) as source:
+                        shutil.copyfileobj(source, staged)
+                elif not ready:
+                    _merge_colabfold_a3m(tar, members, staged)
+                else:
+                    raise _MsaServiceError("MSA archive contains multiple files named 0.a3m")
+        _validate_a3m(staged_path, sequence)
         staged_path.replace(output)
+    except (tarfile.TarError, UnicodeError, ValueError) as exc:
+        raise _MsaServiceError(f"Invalid MSA result archive: {exc}") from exc
     finally:
         if archive_path is not None:
             archive_path.unlink(missing_ok=True)
         if staged_path is not None:
             staged_path.unlink(missing_ok=True)
+
+
+def _service_plan(server_url):
+    if server_url != PROTENIX_MSA_SERVER_URL:
+        return [(server_url, _JOB_TIMEOUT)]
+    timeout = float(os.environ.get("BOLTZSCAN_MSA_FALLBACK_AFTER", "600"))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("BOLTZSCAN_MSA_FALLBACK_AFTER must be a positive number of seconds")
+    return [(server_url, timeout), (COLABFOLD_MSA_SERVER_URL, _JOB_TIMEOUT)]
 
 
 def _fetch_query(query: _Query, server_url: str) -> tuple[Path, bool]:
@@ -307,16 +393,25 @@ def _fetch_query(query: _Query, server_url: str) -> tuple[Path, bool]:
     headers = {"User-Agent": f"boltzscan/{__version__}"}
     with requests.Session() as session:
         session.headers.update(headers)
-        job_id, result = _submit(session, server_url, query.sequence)
-        print(f"MSA {query.record_id}: submitted job {job_id}")
-        _wait_for_completion(session, server_url, job_id, result)
-        _download_a3m(session, server_url, job_id, query.output)
-
-    if read_a3m_query(query.output) != query.sequence:
-        query.output.unlink(missing_ok=True)
-        raise ValueError(f"Downloaded MSA query does not match {query.record_id}")
-    print(f"MSA {query.record_id}: wrote {query.output}")
-    return query.output, False
+        services = _service_plan(server_url)
+        errors = []
+        for index, (service, timeout) in enumerate(services):
+            deadline = time.monotonic() + timeout
+            try:
+                job_id, result = _submit(session, service, query.sequence, deadline=deadline)
+                print(f"MSA {query.record_id}: submitted job {job_id} to {service}", flush=True)
+                _wait_for_completion(session, service, job_id, result, deadline=deadline)
+                _download_a3m(session, service, job_id, query.output,
+                              sequence=query.sequence, deadline=deadline)
+            except (_MsaServiceError, requests.RequestException) as exc:
+                errors.append(f"{service}: {exc}")
+                if index + 1 < len(services):
+                    print(f"MSA {query.record_id}: {exc}; switching from {service} "
+                          f"to {services[index + 1][0]}", flush=True)
+                continue
+            print(f"MSA {query.record_id}: wrote {query.output} (source: {service})", flush=True)
+            return query.output, False
+    raise RuntimeError("MSA services failed: " + "; ".join(errors))
 
 
 def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL):

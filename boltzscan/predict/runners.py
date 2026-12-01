@@ -347,7 +347,7 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
         return subprocess.run(cmd, env=env).returncode
 
 
-def run_esmfold(input_dir, out_dir, seed=None, python_exe=None):
+def run_esmfold(input_dir, out_dir, seed=None, python_exe=None, log_output=False):
     py = _runtime_python(
         python_exe, "BOLTZSCAN_ESMFOLD_PYTHON", "esmfold2"
     )
@@ -386,13 +386,26 @@ def run_esmfold(input_dir, out_dir, seed=None, python_exe=None):
     if seed is not None:
         cmd.extend(["--seed", str(seed)])
     print("[predict:esmfold] " + " ".join(cmd), file=sys.stderr)
+    if log_output:
+        # CommandLog tees Python streams to the invocation log. Stream the
+        # worker's output through stderr as well so long refolds remain visible
+        # in both the terminal and the same PLINK-style log.
+        with subprocess.Popen(
+            cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", bufsize=1,
+        ) as process:
+            for line in process.stdout:
+                print(line, end="", file=sys.stderr, flush=True)
+            return process.wait()
     return subprocess.run(cmd, env=env).returncode
 
 
-def run_prediction(input_dir, out_dir, model="esmfold2", seed=None):
+def run_prediction(input_dir, out_dir, model="esmfold2", seed=None,
+                   log_output=False):
     """Run one input directory through the selected public model."""
     preflight_prediction_inputs(input_dir, model)
     if engine_for_model(model) == "esmfold":
         native_root = native_prediction_dir(input_dir, out_dir, model).parent
-        return run_esmfold(input_dir=input_dir, out_dir=native_root, seed=seed)
+        return run_esmfold(input_dir=input_dir, out_dir=native_root, seed=seed,
+                           log_output=log_output)
     return run_boltz(input_dir=input_dir, out_dir=out_dir, model=model, seed=seed)
