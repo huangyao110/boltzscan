@@ -1068,6 +1068,11 @@ def _command_log_path(args):
         source = Path(args.input)
         root = source.parent.parent if source.parent.name == 'results' else source.parent
         return root / 'refold-topk.log'
+    if command == 'report':
+        if args.output is None:
+            return Path(args.run) / 'report.log'
+        output = Path(args.output)
+        return output.parent / f'{output.name}.log'
     if command == 'valid':
         if getattr(args, 'output', None) is None:
             return Path(args.res_dir) / f'{command}.log'
