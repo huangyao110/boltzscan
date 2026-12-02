@@ -288,7 +288,7 @@ def init_chainpairdict_set(chainlist):
 
 
 def classify_chains(chains, residue_types):
-    nuc_residue_set = {"DA", "DC", "DT", "DG", "A", "C", "U", "G"}
+    nuc_residue_set = {"DA", "DC", "DT", "DG", "DN", "A", "C", "U", "G"}
     chain_types = {}
     
     # Get unique chains and iterate over them
@@ -323,9 +323,9 @@ residue_set= {"ALA", "ARG", "ASN", "ASP", "CYS",
               "GLN", "GLU", "GLY", "HIS", "ILE",
               "LEU", "LYS", "MET", "PHE", "PRO",
               "SER", "THR", "TRP", "TYR", "VAL", "UNK",
-              "DA", "DC", "DT", "DG", "A", "C", "U", "G"}
+              "DA", "DC", "DT", "DG", "DN", "A", "C", "U", "G"}
 
-nuc_residue_set = {"DA", "DC", "DT", "DG", "A", "C", "U", "G"}
+nuc_residue_set = {"DA", "DC", "DT", "DG", "DN", "A", "C", "U", "G"}
 
 with open(pdb_path, 'r') as PDB:
     for line in PDB:

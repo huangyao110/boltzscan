@@ -179,7 +179,7 @@ def _build_parser():
 
     p = sub_parsers.add_parser(
         'wash',
-        help='Publish native Boltz/ESMFold2 outputs in the shared method-named layout',
+        help='Publish prediction outputs in the shared method-named layout',
     )
     p.add_argument('-r', '--run', required=True, help='Run directory containing native predictions')
     p.add_argument('-m', '--model', default='esmfold2', choices=PREDICTION_MODELS,
@@ -465,9 +465,10 @@ Main outputs:
         epilog=(
             'Examples:\n'
             '  boltzscan predict -i RUN/inputs/full -o RUN -m esmfold2\n'
+            '  boltzscan predict -i RUN/inputs/full -o RUN -m opendde_v2 --seed 42\n'
             '  boltzscan predict -i RUN/inputs/crop20 -o RUN -m boltz2 --seed 42\n\n'
             'All Boltz models require a matching local MSA for every protein; '
-            'ESMFold2 also permits explicit no-MSA input.\n'
+            'ESMFold2 and OpenDDE also accept no-MSA input. OpenDDE uses local A3M files when supplied.\n'
             'Boltz resources are automatic: preprocessing uses available CPU cores; '
             'the inference DataLoader uses 2 CPU workers.'
         ),
@@ -886,7 +887,7 @@ def _cmd_predict(args):
             seed=args.seed,
         )
         native_output = native_prediction_dir(args.input_dir, args.output, args.model)
-    except ValueError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(f'boltzscan predict: {exc}') from None
     if rc != 0:
         raise SystemExit(f"{args.model} prediction exited with code {rc}")

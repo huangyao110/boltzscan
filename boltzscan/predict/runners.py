@@ -27,10 +27,9 @@ _BOLTZ_WORKER = Path(__file__).resolve().parent / "_boltz_worker.py"
 _ESMFOLD_WORKER = Path(__file__).resolve().parent / "_esmfold_worker.py"
 
 
-PREDICTION_MODELS = (
-    "esmfold2", "boltz1", "boltz2", "boltz1_ode", "boltz2_ode",
-)
-_BOLTZ_MODELS = frozenset(PREDICTION_MODELS[1:])
+_BOLTZ_MODELS = ("boltz1", "boltz2", "boltz1_ode", "boltz2_ode")
+_OPENDDE_MODELS = ("opendde_v1", "opendde_v2")
+PREDICTION_MODELS = ("esmfold2", *_BOLTZ_MODELS, *_OPENDDE_MODELS)
 _ODE_DEFAULT_SAMPLING_STEPS = 2
 _ODE_DEFAULT_STEP_SCALE = 1.0
 _BOLTZ_NUM_WORKERS = 2
@@ -66,6 +65,8 @@ def engine_for_model(model):
         return "esmfold"
     if model in _BOLTZ_MODELS:
         return "boltz"
+    if model in _OPENDDE_MODELS:
+        return "opendde"
     raise ValueError(f"Unsupported prediction model: {model}")
 
 
@@ -82,10 +83,16 @@ def available_cpu_count():
         return max(1, os.cpu_count() or 1)
 
 
+def native_prediction_prefix(model):
+    engine = engine_for_model(model)
+    backend = model if engine == "opendde" else engine
+    return f"{backend}_results_"
+
+
 def native_prediction_dir(input_dir, out_dir, model):
     """Return the engine-native prediction directory for one input arm."""
     arm = Path(input_dir).stem
-    prefix = "esmfold_results_" if engine_for_model(model) == "esmfold" else "boltz_results_"
+    prefix = native_prediction_prefix(model)
     return Path(out_dir) / f"{prefix}{arm}" / "predictions"
 
 
@@ -172,6 +179,8 @@ def preflight_prediction_inputs(input_dir, model):
                 dna_sequences.extend([sequence] * len(ids))
                 continue
             proteins += len(ids)
+            if engine == "opendde" and set(sequence).intersection("JBZOU"):
+                raise ValueError(f"{model} accepts only standard protein letters and X in {yaml_path}")
             msa = payload.get("msa")
             has_msa = isinstance(msa, str) and msa not in {"", "empty"}
             if not has_msa:
@@ -185,6 +194,8 @@ def preflight_prediction_inputs(input_dir, model):
                 raise ValueError(f"MSA file not found for protein chain {ids}: {msa_path}")
             if engine == "esmfold" and msa_path.suffix != ".a3m":
                 raise ValueError(f"ESMFold2 MSA must be .a3m: {msa_path}")
+            if engine == "opendde" and msa_path.suffix != ".a3m":
+                raise ValueError(f"OpenDDE MSA must be .a3m: {msa_path}")
             if msa_path not in msa_queries:
                 msa_queries[msa_path] = _msa_query_sequence(msa_path)
             query = msa_queries[msa_path]
@@ -404,8 +415,14 @@ def run_prediction(input_dir, out_dir, model="esmfold2", seed=None,
                    log_output=False):
     """Run one input directory through the selected public model."""
     preflight_prediction_inputs(input_dir, model)
-    if engine_for_model(model) == "esmfold":
+    engine = engine_for_model(model)
+    if engine == "esmfold":
         native_root = native_prediction_dir(input_dir, out_dir, model).parent
         return run_esmfold(input_dir=input_dir, out_dir=native_root, seed=seed,
                            log_output=log_output)
+    if engine == "opendde":
+        from boltzscan.predict.opendde import run_opendde
+
+        native_root = native_prediction_dir(input_dir, out_dir, model).parent
+        return run_opendde(input_dir, native_root, model=model, seed=seed)
     return run_boltz(input_dir=input_dir, out_dir=out_dir, model=model, seed=seed)

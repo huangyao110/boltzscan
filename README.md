@@ -101,6 +101,44 @@ model runtimes can resolve their checkpoints from the upstream cache. For
 offline or shared-storage deployments, configure the local weight directories
 as described below.
 
+#### OpenDDE
+
+BoltzScan calls the OpenDDE 2.0 CLI in a separate environment. Use the
+[official OpenDDE image](https://github.com/aurekaresearch/OpenDDE/blob/main/docs/docker_installation.md)
+or put an independently installed `opendde` executable on `PATH`. Set
+`BOLTZSCAN_OPENDDE_EXECUTABLE` if the CLI lives outside `PATH`.
+
+```bash
+docker pull aurekaresearch/opendde:v2
+export BOLTZSCAN_OPENDDE_IMAGE=aurekaresearch/opendde:v2
+export OPENDDE_ROOT_DIR=/path/to/opendde_data
+```
+
+Prepare `common/` and the general-purpose checkpoint under that data directory
+using the [OpenDDE inference instructions](https://github.com/aurekaresearch/OpenDDE/blob/main/docs/inference_instructions.md).
+`opendde_v2` loads `checkpoint/opendde_v2.pt`, and `opendde_v1` loads
+`checkpoint/opendde.pt`. The default data directory is `~/.cache/opendde`.
+Set `BOLTZSCAN_OPENDDE_DEVICE=cpu` to use the image without GPU passthrough.
+The v2 checkpoint is subject to the [OpenDDE-v2 Community License](https://github.com/aurekaresearch/OpenDDE/blob/main/LICENSE-OpenDDE-v2.md).
+
+```bash
+boltzscan predict -i RUN/inputs/full -o RUN --model opendde_v2 --seed 42
+boltzscan wash --run RUN --model opendde_v2
+boltzscan ipsae --run RUN --model opendde_v2
+```
+
+You can also select OpenDDE directly in `boltzscan run`, with or without
+`--crop`. The main workflow creates no-MSA inputs. Standalone `predict` uses
+local `.a3m` files when they are specified in the YAML and accepts no-MSA
+inputs in the same directory. The adapter emits one sample per input, with
+200 diffusion steps, 10 recycles, and BF16 precision. The original OpenDDE CIF and confidence
+JSONs are kept under `opendde_v2_results_<arm>/native/`; `wash` exposes the
+converted files via `opendde_v2_prediction/<arm>/`. Existing `boltz_iptm*`
+score columns contain the selected backend's native ipTM values. Use separate
+run roots to retain model-specific score tables for comparisons.
+
+### Install the PWM reference
+
 `boltzscan install-pwm-refs` calls the system `wget` downloader from Python,
 downloads the built-in GitHub Release asset, verifies its fixed SHA256, and
 installs it at `data/pwms/_refs`. There is no separate manual `wget` step. If
@@ -223,9 +261,9 @@ Boltz inputs receive a synchronously cropped A3M owned by the crop input
 directory. If an interface cannot be found, the command fails explicitly
 instead of silently falling back to the HMMER interval or the full protein.
 
-Select the predictor directly with
-`--model {esmfold2,boltz1,boltz2,boltz1_ode,boltz2_ode}`; there is no separate engine
-argument. ESMFold2 uses `msa: empty`. ESMFold2, Boltz1, and Boltz2 retain their
+Select the predictor with `--model`. The choices are `esmfold2`, `boltz1`,
+`boltz2`, `boltz1_ode`, `boltz2_ode`, `opendde_v1`, and `opendde_v2`.
+The main workflow uses `msa: empty` for ESMFold2 and OpenDDE. ESMFold2, Boltz1, and Boltz2 retain their
 native scientific inference defaults. `boltz1_ode` and `boltz2_ode` apply the
 same BoltzScan ODE protocol—two sampling steps and step scale 1.0—to the
 Boltz1 and Boltz2 model families respectively. The only public inference
@@ -247,7 +285,7 @@ reverse-complementary DNA duplex, rejects illegal polymer characters and
 missing files, and checks that the first MSA sequence equals the YAML protein
 sequence after A3M gap/insertion removal. It prints `MSA`, `no-MSA`, or `mixed`
 for the input directory. Every Boltz model requires a matching local `.a3m` or
-`.csv` MSA for each protein; only ESMFold2 permits explicit no-MSA input.
+`.csv` MSA for each protein. ESMFold2 and OpenDDE accept no-MSA input.
 
 For any Boltz model, the primary `run` command generates or reuses these A3M
 files automatically under `RUN/msa/`. The lower-level `msa` developer command
@@ -379,8 +417,8 @@ creates real directories with hard-linked files, falling back to copies only
 when the filesystem cannot hard-link; rerun it to refresh the snapshot. Both
 modes preserve the native source tree. `wash_manifest.json` records every
 source, destination, mode, file count, and available inference parameters.
-The concrete published root is `esmfold2_prediction`, `boltz1_prediction`,
-`boltz2_prediction`, `boltz1_ode_prediction`, or `boltz2_ode_prediction`.
+The published root uses the selected model name, such as `esmfold2_prediction`,
+`boltz2_ode_prediction`, or `opendde_v2_prediction`.
 
 `model_id` identifies a unique structural job. Do not use
 `filtered_model_scan_level_res.csv` as a gene-regulatory edge list. Use

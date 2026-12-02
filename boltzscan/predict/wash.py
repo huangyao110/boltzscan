@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from boltzscan.predict.runners import engine_for_model, prediction_root_name
+from boltzscan.predict.runners import (
+    engine_for_model,
+    native_prediction_prefix,
+    prediction_root_name,
+)
 
 
 @dataclass(frozen=True)
@@ -37,9 +41,7 @@ def _add_source(sources, arm, source):
 def discover_native_predictions(run_dir, model):
     """Return ``arm -> native predictions directory`` without changing it."""
     run_dir = Path(run_dir)
-    engine = engine_for_model(model)
-
-    prefix = "boltz_results_" if engine == "boltz" else "esmfold_results_"
+    prefix = native_prediction_prefix(model)
     sources = {}
     for result_dir in sorted(run_dir.glob(f"{prefix}*")):
         source = result_dir / "predictions"

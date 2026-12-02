@@ -26,6 +26,7 @@ There is no repository-level test suite or lint config. Before submitting change
 - `python -m pytest -q tests/test_refold.py`: verify per-TF top-k selection, CSV schema, incomplete-score handling, and command logging without loading model weights.
 - `python -m pytest -q tests/test_msa.py`: verify MSA reuse, Protenix timeouts and ColabFold failover, archive conversion, and query/alignment validation without network access.
 - `python -m pytest -q tests/test_report.py`: verify HTML, CSV, and log creation for an explicit report output path.
+- `python -m pytest -q tests/test_opendde.py`: verify OpenDDE batching, resume, output conversion and ipSAE scoring without model weights.
 
 ## Commit & Pull Request Guidelines
 
