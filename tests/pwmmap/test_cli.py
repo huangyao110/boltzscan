@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from boltzscan.toolchain import pwm_reference_dir
 from boltzscan.cli import (
     BOLTZSCAN_BANNER,
     _build_parser,
@@ -64,7 +65,7 @@ def test_map_pwm_loso_is_orthogonal_to_clustering(tmp_path, monkeypatch, unclust
 
     loso_refs = output / 'refs_loso'
     assert calls['subset'] == (
-        Path('data/pwms/_refs'), loso_refs, ('Solanum lycopersicum',),
+        pwm_reference_dir(), loso_refs, ('Solanum lycopersicum',),
     )
     assert calls['map']['refs_dir'] == loso_refs
     assert calls['map']['collapse_clusters'] is not unclustered
@@ -95,7 +96,7 @@ def test_install_pwm_refs_uses_built_in_release_by_default():
     ns = parser.parse_args(['install-pwm-refs'])
     assert ns.url == DEFAULT_REFERENCE_RELEASE_URL
     assert ns.sha256 == DEFAULT_REFERENCE_RELEASE_SHA256
-    assert ns.refs == 'data/pwms/_refs'
+    assert Path(ns.refs) == pwm_reference_dir(install=True)
 
 
 def test_install_pwm_refs_accepts_release_override():

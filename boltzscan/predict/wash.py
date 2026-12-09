@@ -10,10 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from boltzscan.predict.runners import (
+    checked_parameters,
     engine_for_model,
+    inference_parameters,
     native_prediction_prefix,
     prediction_root_name,
 )
+from boltzscan.predict.selection import select_model
 
 
 @dataclass(frozen=True)
@@ -27,27 +30,22 @@ class WashSummary:
     copied: int
 
 
-def _add_source(sources, arm, source):
-    source = Path(source)
-    previous = sources.get(arm)
-    if previous is not None and previous.resolve() != source.resolve():
-        raise ValueError(
-            f"Multiple native prediction directories found for arm {arm}: "
-            f"{previous} and {source}"
-        )
-    sources[arm] = source
-
-
 def discover_native_predictions(run_dir, model):
-    """Return ``arm -> native predictions directory`` without changing it."""
+    """Select the requested model even when Boltz variants share a result prefix."""
     run_dir = Path(run_dir)
     prefix = native_prediction_prefix(model)
     sources = {}
+    conflicts = []
     for result_dir in sorted(run_dir.glob(f"{prefix}*")):
         source = result_dir / "predictions"
-        if result_dir.is_dir() and source.is_dir():
-            _add_source(sources, result_dir.name[len(prefix):], source)
-
+        if source.is_dir():
+            _, params = inference_parameters(source)
+            if params.get("model", model) == model:
+                sources[result_dir.name[len(prefix):]] = source
+            else:
+                conflicts.append(source)
+    if conflicts and not sources and not (run_dir / prediction_root_name(model)).is_dir():
+        checked_parameters(conflicts[0], model)
     return sources
 
 
@@ -134,25 +132,11 @@ def _hard_publish(source, destination):
     return stats
 
 
-def _load_inference_parameters(source):
-    candidates = (
-        source.parent / "inference_parameters.json",
-        source / "inference_parameters.json",
-        source.parent.parent / "inference_parameters.json",
-    )
-    for candidate in candidates:
-        if candidate.is_file():
-            try:
-                return str(candidate.resolve()), json.loads(candidate.read_text())
-            except (OSError, json.JSONDecodeError):
-                return str(candidate.resolve()), None
-    return None, None
-
-
 def wash_prediction_outputs(
     run_dir,
     *,
-    model="esmfold2",
+    model=None,
+    speed_kernel=False,
     mode="soft",
     arms=None,
 ):
@@ -169,6 +153,7 @@ def wash_prediction_outputs(
     if not run_dir.is_dir():
         raise FileNotFoundError(f"Run directory not found: {run_dir}")
 
+    model = select_model(model, speed_kernel, run_dir=run_dir)
     engine = engine_for_model(model)
     sources = discover_native_predictions(run_dir, model)
     if arms is not None:
@@ -184,18 +169,7 @@ def wash_prediction_outputs(
             f"No native {engine} prediction directories found under {run_dir}"
         )
 
-    method_model = model
-    source_metadata = {}
-    for arm, source in sources.items():
-        parameters_file, parameters = _load_inference_parameters(source)
-        recorded_model = parameters.get("model") if isinstance(parameters, dict) else None
-        if recorded_model is not None and recorded_model != method_model:
-            raise ValueError(
-                f"Native {arm} metadata records model={recorded_model}, "
-                f"not requested model={method_model}"
-            )
-        source_metadata[arm] = (parameters_file, parameters)
-
+    source_metadata = {arm: inference_parameters(path) for arm, path in sources.items()}
     method_root = run_dir / prediction_root_name(model)
     method_root.mkdir(parents=True, exist_ok=True)
     arm_manifest = {}
@@ -231,7 +205,7 @@ def wash_prediction_outputs(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "run_dir": str(run_dir.resolve()),
         "engine": engine,
-        "model": method_model,
+        "model": model,
         "mode": mode,
         "source_policy": "preserve",
         "hard_mode_policy": "hard-link files; copy only when hard links are unavailable",

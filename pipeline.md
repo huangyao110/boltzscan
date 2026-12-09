@@ -171,9 +171,9 @@ hmmsearch --cut_ga --cpu <N> --domtblout pfam.domtbl -o /dev/null \
 boltzscan install-pwm-refs
 ```
 
-该命令内置当前 Google Drive 发布链接和 SHA256，自动下载、校验并安装到
-`data/pwms/_refs`。若该目录已有数据库，显式增加 `--replace`，旧目录会先被移动到
-带时间戳的备份。发布包同时安装 70-profile 的植物 TF Pfam 精简库；普通用户不再需要
+该命令从 GitHub Release 下载参考库，校验 SHA256 后安装到用户数据目录。
+Linux 默认路径为 `~/.local/share/boltzscan/pwms/_refs`，也可以用 `--refs` 指定位置。若该目录已有数据库，显式增加 `--replace`，旧目录会先被移动到
+带时间戳的备份。发布包同时安装含 86 个 profile 的植物 TF Pfam 精简库；普通用户不再需要
 另行下载完整 Pfam-A。开发者测试其他发布包时仍可同时覆盖 `--url` 和 `--sha256`。
 
 开发者更新数据库时运行：
@@ -191,7 +191,7 @@ boltzscan build-pwm-refs \
 最后写出运行时精简 `tar.gz` 和相邻 SHA256 文件。参考库只需安装或构建一次，后续
 物种映射不联网。若核心文件和 cluster 已存在且没有 `--refresh`，代码直接复用并重新
 打包。归档不包含原始下载缓存、日志、`pfam.domtbl` 和 `_cluster_work`。
-完整 Pfam-A 仅作为维护者构建输入；命令会抽取规则实际依赖的 70 个 profile，并把
+完整 Pfam-A 仅作为维护者构建输入；命令会抽取规则实际依赖的 profile，并把
 `pfam/plant_tf_pfam.hmm`、profile 清单及源文件/子集 SHA256 一同放入运行时发布包。
 
 ### 7.1 数据来源与版本策略

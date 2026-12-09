@@ -8,6 +8,8 @@ from pathlib import Path
 import platform
 import sys
 
+from boltzscan.predict.readiness import check_backend
+from boltzscan.predict.selection import select_model
 from boltzscan.pwmmap.archive import validate_runtime_store
 from boltzscan.pwmmap.pfam import (
     RUNTIME_PFAM_MANIFEST,
@@ -20,6 +22,7 @@ from boltzscan.toolchain import (
     executable_version,
     install_toolchain,
     managed_tool_root,
+    pwm_reference_dir,
     resolve_executable,
 )
 
@@ -96,7 +99,7 @@ def _tool_checks(tool_dir):
 
 
 def _data_checks(refs, pfam):
-    refs = Path(refs).expanduser()
+    refs = pwm_reference_dir(refs)
     try:
         counts = validate_runtime_store(refs)
     except (FileNotFoundError, OSError, ValueError) as exc:
@@ -138,9 +141,19 @@ def _data_checks(refs, pfam):
         yield DoctorCheck("Plant-TF Pfam", "OK", detail)
 
 
-def inspect_environment(*, refs="data/pwms/_refs", pfam=None, tool_dir=None):
+def _backend_check(model):
+    component = f"Prediction ({model})"
+    try:
+        detail = check_backend(model, read_only=True)
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        return DoctorCheck(component, "MISSING", str(exc))
+    return DoctorCheck(component, "OK", detail)
+
+
+def inspect_environment(*, refs=None, pfam=None, tool_dir=None, model=None, speed_kernel=False):
     checks = tuple([
         *_python_checks(),
+        _backend_check(select_model(model, speed_kernel)),
         *_vendored_source_checks(),
         *_tool_checks(tool_dir),
         *_data_checks(refs, pfam),
@@ -163,14 +176,14 @@ def print_summary(summary: DoctorSummary):
         print("Result: environment is ready")
 
 
-def run_doctor(*, fix=False, refs="data/pwms/_refs", pfam=None, tool_dir=None,
+def run_doctor(*, fix=False, refs=None, pfam=None, tool_dir=None, model=None, speed_kernel=False,
                report=print):
     if fix:
         install_toolchain(tool_dir=tool_dir, report=report)
     summary = inspect_environment(
         refs=refs,
         pfam=pfam,
-        tool_dir=tool_dir,
+        tool_dir=tool_dir, model=model, speed_kernel=speed_kernel,
     )
     print_summary(summary)
     return summary

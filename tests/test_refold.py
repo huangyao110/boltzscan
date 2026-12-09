@@ -30,7 +30,8 @@ def _score_table():
     ])
 
 
-def test_refold_topk_selects_each_tf_and_prefixes_scores(tmp_path, monkeypatch):
+@pytest.mark.parametrize('model', ['esmfold2', 'esmfold2_cuda'])
+def test_refold_topk_selects_each_tf_and_prefixes_scores(tmp_path, monkeypatch, model):
     source = tmp_path / 'run' / 'results' / 'full_model_input_ipsae.csv.gz'
     source.parent.mkdir(parents=True)
     table = _score_table()
@@ -56,13 +57,14 @@ def test_refold_topk_selects_each_tf_and_prefixes_scores(tmp_path, monkeypatch):
 
     monkeypatch.setattr(refold, 'run_prediction', fake_predict)
     monkeypatch.setattr(refold, 'score_ipsae_table', fake_score)
-    summary = refold.refold_topk(source, top_k=2, seed=11, processes=2)
+    summary = refold.refold_topk(source, top_k=2, seed=11, processes=2, model=model)
 
-    assert calls == [('esmfold2', 11, True, {'a', 'b', 'd'})]
+    assert calls == [(model, 11, True, {'a', 'b', 'd'})]
     assert summary.selected == summary.scored == 3
     assert summary.tf_count == 2
     assert summary.output.parent == source.parent
-    assert summary.output.name == 'full_model_input_ipsae_refold_top2.csv.gz'
+    suffix = '_esmfold2_cuda' if model == 'esmfold2_cuda' else ''
+    assert summary.output.name == f'full_model_input_ipsae_refold_top2{suffix}.csv.gz'
     result = pd.read_csv(summary.output)
     assert result.columns.tolist() == [
         'model_id', 'tf_name', 'tf_seq', 'canonical_dsdna',

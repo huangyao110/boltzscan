@@ -174,3 +174,27 @@ def test_wget_environment_uses_desktop_proxy_when_shell_has_none(monkeypatch):
     assert environment['http_proxy'] == 'http://127.0.0.1:7897'
     assert environment['https_proxy'] == 'http://127.0.0.1:7897'
     assert source == 'desktop settings'
+
+
+def test_default_install_is_reused_from_another_project(tmp_path, monkeypatch):
+    from boltzscan.cli import main
+    from boltzscan.toolchain import pwm_reference_dir
+
+    projects = [tmp_path / name for name in ("first", "second")]
+    for project in projects:
+        project.mkdir()
+    monkeypatch.setenv("BOLTZSCAN_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(projects[0])
+    source = _runtime_store(tmp_path)
+    legacy = projects[0] / "data/pwms/_refs"
+    legacy.parent.mkdir(parents=True)
+    legacy.symlink_to(source)
+    assert pwm_reference_dir().resolve() == source
+    packed = pack_reference_store(source, tmp_path / "reference.tar.gz")
+    main(["install-pwm-refs", "--url", str(packed.archive), "--sha256", packed.sha256])
+    expected = tmp_path / "home/pwms/_refs"
+    assert pwm_reference_dir() == expected
+    monkeypatch.chdir(projects[1])
+    assert pwm_reference_dir() == expected
+    assert validate_runtime_store(pwm_reference_dir())["n_meme_motifs"] == 1
+    assert pwm_reference_dir(legacy) == legacy

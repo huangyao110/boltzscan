@@ -19,8 +19,9 @@ def calc_ipsae(cif_file, pae_file, ipsae_script=None):
         raise Exception(f"ipsae script execution failed: {e}") from e
 
 
-def read_ipsae(ipsae_file):
-    df = pd.read_csv(ipsae_file, skipinitialspace=True, sep=' ')
+def read_ipsae(ipsae_file, *, usecols=None):
+    df = pd.read_csv(ipsae_file, skipinitialspace=True, sep=' ', usecols=usecols,
+                     index_col=False if usecols is not None else None)
     for col in df.columns:
         if df[col].dtype == 'object':
             df[col] = df[col].map(lambda x: x.strip() if isinstance(x, str) else x)
@@ -486,8 +487,9 @@ def _find_existing_ipsae_file(pred_dir):
 
 
 def _read_ipsae_metrics(ipsae_file):
-    df = read_ipsae(ipsae_file)
     required = {'Type', 'Chn1', 'Chn2', 'ipSAE', 'ipTM_af', 'pDockQ'}
+    # The trailing Model path is unquoted and can contain spaces.
+    df = read_ipsae(ipsae_file, usecols=lambda column: column in required)
     missing = required.difference(df.columns)
     if missing:
         raise ValueError(f"missing columns: {', '.join(sorted(missing))}")

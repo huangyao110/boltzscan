@@ -1,7 +1,6 @@
 """Find one reusable TF--dsDNA interface and build cropped model inputs."""
 
 from dataclasses import dataclass
-import json
 from pathlib import Path
 
 import pandas as pd
@@ -10,11 +9,13 @@ from Bio.SeqUtils import seq1
 
 from boltzscan.msa import read_a3m_query
 from boltzscan.predict.runners import (
-    engine_for_model,
+    checked_parameters,
+    model_requires_msa,
     native_prediction_dir,
     prediction_root_name,
     run_prediction,
 )
+from boltzscan.predict.selection import read_run_config, select_model
 from boltzscan.utils.boltz_input import (
     _build_msa_dct,
     _resolve_msa_path,
@@ -136,6 +137,7 @@ def _prediction_directory(run_dir, model):
             return arm, published
         native = native_prediction_dir(run_dir / 'inputs' / arm, run_dir, model)
         if native.is_dir():
+            checked_parameters(native, model)
             return arm, native
     raise FileNotFoundError(
         f'No interface/full predictions found in {run_dir}; run full interface localization first'
@@ -149,15 +151,12 @@ def _prediction_cif(prediction_dir, model_id):
     return candidates[0] if candidates else None
 
 
-def run_interface_stage(run_dir, flank=None, cutoff=5.0, model=None, seed=None):
+def run_interface_stage(run_dir, flank=None, cutoff=5.0, model=None, seed=None, speed_kernel=False):
     """Run or reuse one full localizer prediction per TF, then build crop inputs."""
     run_dir = Path(run_dir)
-    config_path = run_dir / 'run_config.json'
-    config = json.loads(config_path.read_text()) if config_path.is_file() else {}
-    model = model or config.get('model')
+    config = read_run_config(run_dir)
+    model = select_model(model, speed_kernel, run_dir=run_dir, config=config)
     seed = config.get('seed') if seed is None else seed
-    if model is None:
-        raise ValueError('Prediction model is unknown; pass --model or use a BoltzScan run')
     input_dir = run_dir / 'inputs' / 'interface'
     if not input_dir.is_dir() or not any(input_dir.glob('*.yaml')):
         raise FileNotFoundError(
@@ -168,6 +167,8 @@ def run_interface_stage(run_dir, flank=None, cutoff=5.0, model=None, seed=None):
     native = native_prediction_dir(input_dir, run_dir, model)
     published = run_dir / prediction_root_name(model) / 'interface'
     existing = published if published.is_dir() else native
+    if native.is_dir() and existing.resolve() == native.resolve():
+        checked_parameters(native, model)
     complete = existing.is_dir() and all(
         _prediction_cif(existing, model_id) is not None
         for model_id in selected['model_id']
@@ -191,14 +192,11 @@ def run_interface_stage(run_dir, flank=None, cutoff=5.0, model=None, seed=None):
     )
 
 
-def find_interface_crop(run_dir, flank=None, cutoff=5.0, model=None):
+def find_interface_crop(run_dir, flank=None, cutoff=5.0, model=None, speed_kernel=False):
     """Infer one interface per TF and materialize all cropped TF--DNA YAMLs."""
     run_dir = Path(run_dir)
-    config_path = run_dir / 'run_config.json'
-    config = json.loads(config_path.read_text()) if config_path.is_file() else {}
-    model = model or config.get('model')
-    if model is None:
-        raise ValueError('Prediction model is unknown; pass --model or use a BoltzScan run')
+    config = read_run_config(run_dir)
+    model = select_model(model, speed_kernel, run_dir=run_dir, config=config)
     flank = config.get('crop') if flank is None else flank
     if flank is None:
         raise ValueError('Crop flank is unknown; pass --flank or prepare RUN with --crop')
@@ -248,7 +246,7 @@ def find_interface_crop(run_dir, flank=None, cutoff=5.0, model=None):
 
     msa_paths = (
         _tf_msas(model_inputs, run_dir / 'msa')
-        if engine_for_model(model) == 'boltz'
+        if model_requires_msa(model)
         else None
     )
     crop_dir = run_dir / 'inputs' / f'crop{flank}'

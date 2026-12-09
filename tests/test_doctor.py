@@ -98,3 +98,33 @@ def test_vendored_inference_sources_are_available():
     assert manifest["boltz"]["version"] == "2.2.1"
     assert manifest["boltz"]["revision"] == "cb04aeccdd480fd4db707f0bbafde538397fa2ac"
     assert manifest["esm"]["revision"] == "b6b0e8815dc3174a9fe9afd36b222aea57d536c5"
+
+
+def test_missing_selected_executable_stops_run_before_preparation(tmp_path, monkeypatch):
+    import pytest
+    from boltzscan.cli import main
+    from boltzscan.doctor import _backend_check
+
+    monkeypatch.setenv("BOLTZSCAN_CF_EF2", str(tmp_path / "missing-cf-ef2"))
+    failed = _backend_check("esmfold2_cuda")
+    assert failed.status == "MISSING"
+    assert "BOLTZSCAN_CF_EF2" in failed.detail
+    fasta = tmp_path / "input.fa"
+    fasta.write_text(">test\nACGT\n")
+    run = tmp_path / "run"
+    with pytest.raises(SystemExit, match="cf-ef2 not found"):
+        main(["run", "--tf", str(fasta), "--promoters", str(fasta), "--run", str(run), "-sk"])
+    assert {p.name for p in run.iterdir()} == {"run.log"}
+
+
+def test_doctor_probes_the_configured_interpreter(tmp_path, monkeypatch):
+    from boltzscan.doctor import _backend_check
+
+    python = tmp_path / "python"
+    python.write_text("#!/bin/sh\necho 'selected interpreter lacks transformers' >&2\nexit 1\n")
+    python.chmod(0o755)
+    monkeypatch.setenv("BOLTZSCAN_ESMFOLD_PYTHON", str(python))
+    failed = _backend_check("esmfold2")
+    assert failed.status == "MISSING"
+    assert "selected interpreter lacks transformers" in failed.detail
+    assert ".[esmfold2]" in failed.detail

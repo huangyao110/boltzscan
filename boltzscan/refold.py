@@ -116,6 +116,7 @@ def refold_topk(
     score_file: str | Path,
     *,
     top_k: int = 20,
+    model: str = 'esmfold2',
     seed: int | None = None,
     processes: int = 1,
     msa_dir: str | Path | None = None,
@@ -127,6 +128,8 @@ def refold_topk(
     ``msa_dir`` can provide existing per-TF A3M files explicitly.
     """
     source = Path(score_file)
+    if model not in ('esmfold2', 'esmfold2_cuda'):
+        raise ValueError(f'Unsupported ESMFold2 refold model: {model}')
     if not source.is_file():
         raise FileNotFoundError(f'Input score table not found: {source}')
     if processes < 1:
@@ -135,10 +138,12 @@ def refold_topk(
     selected = _select_topk(table, top_k)
     msa_paths = _msa_paths(selected, msa_dir)
     work_dir = _work_dir(source, selected, top_k, seed, msa_paths)
+    suffix = '' if model == 'esmfold2' else f'_{model}'
+    work_dir = work_dir.with_name(work_dir.name + suffix)
     input_dir = work_dir / 'inputs' / 'full'
-    output = source.parent / f'{_input_stem(source)}_refold_top{top_k}.csv.gz'
+    output = source.parent / f'{_input_stem(source)}_refold_top{top_k}{suffix}.csv.gz'
     selected_file = work_dir / 'selected_model_inputs.csv.gz'
-    prediction_dir = native_prediction_dir(input_dir, work_dir, 'esmfold2')
+    prediction_dir = native_prediction_dir(input_dir, work_dir, model)
 
     existing = {path.stem for path in input_dir.glob('*.yaml')}
     expected = set(selected['model_id'])
@@ -155,7 +160,7 @@ def refold_topk(
     print(f'Refold input: {source}; {len(selected)} inputs across {selected.tf_name.nunique()} TF(s)')
     print(f'ESMFold2 inputs: {input_dir}; MSA={"supplied" if msa_paths else "empty"}')
 
-    result = run_prediction(input_dir, work_dir, model='esmfold2', seed=seed,
+    result = run_prediction(input_dir, work_dir, model=model, seed=seed,
                             log_output=True)
     if result != 0:
         raise RuntimeError(f'ESMFold2 prediction failed with exit code {result}; see {prediction_dir}')

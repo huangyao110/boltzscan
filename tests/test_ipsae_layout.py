@@ -47,3 +47,27 @@ def test_ipsae_standalone_output_stays_inside_prediction_arm(tmp_path, monkeypat
     result = pd.read_csv(summary.output)
     assert result['model_id'].tolist() == ['model_abc']
     assert 'TF' not in result and 'TG' not in result
+
+
+def test_ipsae_scores_native_yaml_directory_without_scan_or_wash(tmp_path, monkeypatch):
+    from boltzscan.tfdna import score_tf_dna_run
+
+    job = tmp_path / "opendde_v2_cuda_results_my_inputs/predictions/one"
+    job.mkdir(parents=True)
+    (job / "one.cif").write_text("data_one")
+    monkeypatch.setattr(ipsae_score, "_collect_ipsae_scores",
+                        lambda *a, **kw: ({"one": {"ipsae": 0.7}}, [], {"one"}))
+    assert score_tf_dna_run(out_dir=tmp_path) == ("opendde_v2_cuda", ("my_inputs",))
+    results = tmp_path / "results"
+    assert [p.name for p in results.iterdir()] == ["my_inputs_model_input_ipsae.csv.gz"]
+    table = pd.read_csv(results / "my_inputs_model_input_ipsae.csv.gz")
+    assert table[["model_id", "ipsae"]].values.tolist() == [["one", 0.7]]
+
+
+def test_production_score_requires_its_promoter_mapping(tmp_path):
+    import pytest
+    from boltzscan.tfdna import _run_score_stage
+
+    (tmp_path / "esmfold2_prediction/full").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="Missing run mapping"):
+        _run_score_stage(out_dir=tmp_path, crop=None, processes=1)

@@ -7,7 +7,7 @@ BoltzScan is an installable Python package for GRN inference workflows. Core sou
 ## Build, Test, and Development Commands
 
 - `pip install -e .`: install the package and expose the `boltzscan` CLI; external FIMO is managed by `boltzscan doctor --fix`.
-- `boltzscan doctor`: inspect Python, external-tool, PWM-reference, and Pfam readiness.
+- `boltzscan doctor`: inspect the selected prediction runtime, Python, external tools, PWM references, and Pfam.
 - `boltzscan --help` or `python -m boltzscan --help`: inspect available subcommands.
 - `boltzscan promoter -gff <genes.gff3> -g <genome.fa> -o promoters --format fasta`: extract promoter FASTA.
 - `boltzscan fimo-scan -f <promoters.fa> -m <meme_dir> -t <tf2pwms.json> --tf-fasta <tf.fa> -o <out>`: build motif scan outputs.
@@ -23,10 +23,13 @@ Follow the existing Python style: 4-space indentation, `snake_case` functions an
 
 There is no repository-level test suite or lint config. Before submitting changes, run the specific CLI path you changed with small fixture inputs when possible, and at minimum run `python -m compileall boltzscan` to catch syntax/import issues. If adding tests, use `tests/` with `test_<module>.py` naming and document any new `pytest` command in this file or the PR.
 
+- `python -m pytest -q tests` runs the CLI, inference adapter, scoring, and PWM reference regressions.
 - `python -m pytest -q tests/test_refold.py`: verify per-TF top-k selection, CSV schema, incomplete-score handling, and command logging without loading model weights.
 - `python -m pytest -q tests/test_msa.py`: verify MSA reuse, Protenix timeouts and ColabFold failover, archive conversion, and query/alignment validation without network access.
 - `python -m pytest -q tests/test_report.py`: verify HTML, CSV, and log creation for an explicit report output path.
 - `python -m pytest -q tests/test_opendde.py`: verify OpenDDE batching, resume, output conversion and ipSAE scoring without model weights.
+- `python -m pytest -q tests/test_colabfold_cuda.py` checks Boltz-2, ESMFold2 and OpenDDE-v2 CUDA batch recovery, MSA handling, structure conversion and ipSAE scoring without model weights.
+- `python -m pytest -q tests/test_speed_kernel.py` checks the global acceleration switch, staged runs and selection of CUDA outputs.
 
 ## Commit & Pull Request Guidelines
 

@@ -29,7 +29,8 @@ _ESMFOLD_WORKER = Path(__file__).resolve().parent / "_esmfold_worker.py"
 
 _BOLTZ_MODELS = ("boltz1", "boltz2", "boltz1_ode", "boltz2_ode")
 _OPENDDE_MODELS = ("opendde_v1", "opendde_v2")
-PREDICTION_MODELS = ("esmfold2", *_BOLTZ_MODELS, *_OPENDDE_MODELS)
+CUDA_MODELS = ("boltz2_cuda", "esmfold2_cuda", "opendde_v2_cuda")
+PREDICTION_MODELS = ("esmfold2", *_BOLTZ_MODELS, *CUDA_MODELS, *_OPENDDE_MODELS)
 _ODE_DEFAULT_SAMPLING_STEPS = 2
 _ODE_DEFAULT_STEP_SCALE = 1.0
 _BOLTZ_NUM_WORKERS = 2
@@ -54,9 +55,21 @@ def _runtime_python(explicit, env_var, runtime):
         raise ModuleNotFoundError(
             f"{runtime} inference dependencies are missing from {sys.executable}: "
             f"{', '.join(missing)}. Install the `{runtime}` extra in this environment "
+            f"with `python -m pip install '.[{runtime}]'` from the checkout "
             f"or set {env_var} to another Python interpreter."
         )
     return sys.executable
+
+
+def resolve_speed_kernel(model, enabled):
+    """Return the existing backend name used by inference, manifests and result paths."""
+    if not enabled or model in CUDA_MODELS:
+        return model
+    accelerated = f"{model}_cuda"
+    if accelerated not in CUDA_MODELS:
+        supported = ", ".join(name.removesuffix("_cuda") for name in CUDA_MODELS)
+        raise ValueError(f"--speed_kernel is unavailable for {model}. Supported models: {supported}")
+    return accelerated
 
 
 def engine_for_model(model):
@@ -65,9 +78,15 @@ def engine_for_model(model):
         return "esmfold"
     if model in _BOLTZ_MODELS:
         return "boltz"
+    if model in CUDA_MODELS:
+        return "colabfold_cuda"
     if model in _OPENDDE_MODELS:
         return "opendde"
     raise ValueError(f"Unsupported prediction model: {model}")
+
+
+def model_requires_msa(model):
+    return engine_for_model(model) == "boltz" or model == "boltz2_cuda"
 
 
 def prediction_root_name(model):
@@ -85,7 +104,7 @@ def available_cpu_count():
 
 def native_prediction_prefix(model):
     engine = engine_for_model(model)
-    backend = model if engine == "opendde" else engine
+    backend = model if engine in {"opendde", "colabfold_cuda"} else engine
     return f"{backend}_results_"
 
 
@@ -94,6 +113,29 @@ def native_prediction_dir(input_dir, out_dir, model):
     arm = Path(input_dir).stem
     prefix = native_prediction_prefix(model)
     return Path(out_dir) / f"{prefix}{arm}" / "predictions"
+
+
+def inference_parameters(source):
+    for root in (source.parent, source, source.parent.parent):
+        path = root / "inference_parameters.json"
+        if path.is_file():
+            try:
+                params = json.loads(path.read_text())
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid inference metadata: {path}") from exc
+            if not isinstance(params, dict):
+                raise ValueError(f"Invalid inference metadata: {path}")
+            return str(path.resolve()), params
+    return None, {}
+
+
+def checked_parameters(source, model):
+    path, params = inference_parameters(source)
+    recorded = params.get("model")
+    if recorded is not None and recorded != model:
+        raise ValueError(f"Native metadata at {path} records model={recorded}, "
+                         f"not requested model={model}. Choose the matching model or a separate run directory.")
+    return path, params
 
 
 def _msa_query_sequence(path):
@@ -128,7 +170,8 @@ def _msa_query_sequence(path):
 
 def preflight_prediction_inputs(input_dir, model):
     """Validate TF-DNA YAMLs and report their MSA mode before inference."""
-    engine = engine_for_model(model)
+    requires_msa = model_requires_msa(model)
+    input_engine = engine_for_model(model.removesuffix("_cuda"))
     input_dir = Path(input_dir)
     yamls = sorted(input_dir.glob("*.yaml")) if input_dir.is_dir() else []
     if not yamls:
@@ -179,12 +222,12 @@ def preflight_prediction_inputs(input_dir, model):
                 dna_sequences.extend([sequence] * len(ids))
                 continue
             proteins += len(ids)
-            if engine == "opendde" and set(sequence).intersection("JBZOU"):
+            if input_engine == "opendde" and set(sequence).intersection("JBZOU"):
                 raise ValueError(f"{model} accepts only standard protein letters and X in {yaml_path}")
             msa = payload.get("msa")
             has_msa = isinstance(msa, str) and msa not in {"", "empty"}
             if not has_msa:
-                if engine == "boltz":
+                if requires_msa:
                     raise ValueError(
                         f"{model} requires a local MSA for protein chain {ids} in {yaml_path}"
                     )
@@ -192,9 +235,9 @@ def preflight_prediction_inputs(input_dir, model):
             msa_path = Path(msa)
             if not msa_path.is_file():
                 raise ValueError(f"MSA file not found for protein chain {ids}: {msa_path}")
-            if engine == "esmfold" and msa_path.suffix != ".a3m":
+            if input_engine == "esmfold" and msa_path.suffix != ".a3m":
                 raise ValueError(f"ESMFold2 MSA must be .a3m: {msa_path}")
-            if engine == "opendde" and msa_path.suffix != ".a3m":
+            if input_engine == "opendde" and msa_path.suffix != ".a3m":
                 raise ValueError(f"OpenDDE MSA must be .a3m: {msa_path}")
             if msa_path not in msa_queries:
                 msa_queries[msa_path] = _msa_query_sequence(msa_path)
@@ -264,7 +307,7 @@ def _runtime_environment(python_exe, source_dir, source_package, model):
 
 def _python_module_available(python_exe, module, env):
     """Return whether an optional module imports in the selected runtime."""
-    python_path = Path(python_exe).resolve()
+    python_path = Path(python_exe).absolute()
     probe = subprocess.call(
         [str(python_path), "-c", f"import {module}"],
         env=env,
@@ -304,7 +347,8 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
             "using the upstream --no_kernels fallback",
             file=sys.stderr,
         )
-    native_result_dir = Path(out_dir) / f"boltz_results_{Path(input_dir).stem}"
+    native_result_dir = native_prediction_dir(input_dir, out_dir, model).parent
+    checked_parameters(native_result_dir / "predictions", model)
     _write_inference_parameters(
         native_result_dir,
         engine="boltz",
@@ -416,6 +460,11 @@ def run_prediction(input_dir, out_dir, model="esmfold2", seed=None,
     """Run one input directory through the selected public model."""
     preflight_prediction_inputs(input_dir, model)
     engine = engine_for_model(model)
+    if engine == "colabfold_cuda":
+        from boltzscan.predict.colabfold_cuda import run_colabfold_cuda
+
+        native_root = native_prediction_dir(input_dir, out_dir, model).parent
+        return run_colabfold_cuda(input_dir, native_root, model=model, seed=seed)
     if engine == "esmfold":
         native_root = native_prediction_dir(input_dir, out_dir, model).parent
         return run_esmfold(input_dir=input_dir, out_dir=native_root, seed=seed,

@@ -5,6 +5,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from boltzscan.toolchain import pwm_reference_dir
+
 from boltzscan.pwmmap import dbd, align
 from boltzscan.pwmmap.refs import load_ref_store, load_ref_index
 from boltzscan.pwmmap.thresholds import cutoff_for
@@ -25,11 +27,11 @@ def _blast(query_fasta, store, blastp, makeblastdb, cpu, min_cov, work_dir):
     return align.blast_dbd_pct_id(query_fasta, db, blastp, cpu=cpu, min_cov=min_cov)
 
 
-def map_species(species_fasta, out_dir, refs_dir="data/pwms/_refs", domtbl=None,
+def map_species(species_fasta, out_dir, refs_dir=None, domtbl=None,
                 threshold_mode="family", threshold=0.70, min_cov=0.8,
                 blastp=None, makeblastdb=None, pfam=None, cpu=8,
                 collapse_clusters=True):
-    refs_dir = Path(refs_dir)
+    refs_dir = pwm_reference_dir(refs_dir)
     pfam = resolve_runtime_pfam(refs_dir, explicit=pfam)
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     txt_dir = out_dir/"txt"; meme_dir = out_dir/"meme"

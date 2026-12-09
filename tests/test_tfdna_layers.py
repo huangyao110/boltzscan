@@ -282,7 +282,7 @@ def test_boltz_stage_runs_only_requested_arms(
     assert manifest['source_policy'] == 'preserve'
 
 
-@pytest.mark.parametrize('model', ['boltz1', 'boltz2', 'boltz1_ode', 'boltz2_ode'])
+@pytest.mark.parametrize('model', ['boltz1', 'boltz2', 'boltz2_cuda', 'boltz1_ode', 'boltz2_ode'])
 def test_every_boltz_model_prepare_generates_msa_and_keeps_logs_at_run_root(
     tmp_path, monkeypatch, model
 ):
@@ -375,6 +375,7 @@ def test_run_score_stage_uses_only_available_prediction_arms(tmp_path, monkeypat
         'out_dir': tmp_path / 'run',
         'processes': 4,
         'model': 'boltz2',
+        'require_mapping': True,
     }
 
 
@@ -386,6 +387,9 @@ def test_run_restores_model_crop_and_seed_from_run_config(tmp_path, monkeypatch)
     promoters.write_text('>gene1\nACGT\n')
     observed = {}
 
+    from boltzscan.predict import readiness
+
+    monkeypatch.setattr(readiness, 'check_backend', lambda model: model)
     monkeypatch.setattr(tfdna, '_run_prepare_stage', lambda **_kwargs: None)
     monkeypatch.setattr(
         tfdna,

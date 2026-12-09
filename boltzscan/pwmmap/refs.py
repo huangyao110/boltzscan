@@ -3,6 +3,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from boltzscan.toolchain import pwm_reference_dir
+
 from boltzscan.pwmmap import dbd, pwmio
 from boltzscan.pwmmap.pfam import (
     DEFAULT_FULL_PFAM,
@@ -54,9 +56,9 @@ def load_ref_index(refs_dir):
     return out
 
 
-def build_reference_db(refs_dir="data/pwms/_refs", pfam=None,
+def build_reference_db(refs_dir=None, pfam=None,
                        cpu=8, refresh=False, include_cisbp=True, include_jaspar=True):
-    root = Path(refs_dir)
+    root = pwm_reference_dir(refs_dir, install=True)
     source_pfam = Path(pfam).expanduser() if pfam else DEFAULT_FULL_PFAM
 
     # idempotency — skip rebuild if both artifacts exist and refresh not requested

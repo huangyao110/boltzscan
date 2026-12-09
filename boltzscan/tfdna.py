@@ -15,9 +15,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 
 import pandas as pd
+
+from boltzscan.predict.runners import prediction_root_name
+from boltzscan.predict.selection import read_run_config, select_model
+from boltzscan.toolchain import pwm_reference_dir
 
 
 _STAGES = {'all', 'prepare', 'predict', 'score'}
@@ -42,49 +47,37 @@ def _selected_stages(stage):
     return ('prepare', 'predict', 'score') if stage == 'all' else (stage,)
 
 
-def _read_run_config(out_dir):
-    path = Path(out_dir) / _RUN_CONFIG
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"Run configuration not found: {path}. Run prepare first."
-        )
-    try:
-        config = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid run configuration: {path}") from exc
-    if config.get('schema_version') != 1:
-        raise ValueError(f"Unsupported run configuration schema: {path}")
-    return config
-
-
 def _write_run_config(out_dir, *, model, crop, seed):
     path = Path(out_dir) / _RUN_CONFIG
-    staged = path.with_suffix('.json.tmp')
-    staged.write_text(json.dumps({
-        'schema_version': 1,
-        'model': model,
-        'crop': crop,
-        'seed': seed,
-    }, indent=2) + '\n')
-    staged.replace(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+        staged = Path(temporary) / path.name
+        staged.write_text(json.dumps({
+            'schema_version': 1,
+            'model': model,
+            'crop': crop,
+            'seed': seed,
+        }, indent=2) + '\n')
+        staged.replace(path)
     return path
 
 
-def _resolve_run_settings(out_dir, *, prepare, reuse, model, crop, seed):
+def _resolve_run_settings(out_dir, *, prepare, reuse, model, crop, seed, speed_kernel):
     config_path = Path(out_dir) / _RUN_CONFIG
     use_existing = not prepare or (reuse and config_path.is_file())
+    config = read_run_config(out_dir, required=True) if use_existing else {}
+    effective_model = select_model(model, speed_kernel, run_dir=out_dir, config=config, strict=True)
     if not use_existing:
-        return model or 'esmfold2', crop, seed
+        return effective_model, crop, seed, False
 
-    config = _read_run_config(out_dir)
-    requested = {'model': model, 'crop': crop, 'seed': seed}
+    saved_model = config['model']
+    requested = {'crop': crop, 'seed': seed}
     for name, value in requested.items():
         if value is not None and value != config.get(name):
             raise ValueError(
                 f"--{name}={value} conflicts with {config_path.name}: "
                 f"{config.get(name)}"
             )
-    return config['model'], config.get('crop'), config.get('seed')
+    return effective_model, config.get('crop'), config.get('seed'), effective_model != saved_model
 
 
 def _normalise_excluded_species(values):
@@ -119,7 +112,7 @@ def _resolve_pwm_inputs(
     out_dir = Path(out_dir)
     pwm_dir = out_dir / 'pwm'
     _refuse_existing(pwm_dir, 'PWM mapping directory', reuse)
-    refs_for_mapping = Path(refs)
+    refs_for_mapping = pwm_reference_dir(refs)
     if exclude_species:
         from boltzscan.pwmmap.leaveout import create_reference_subset
 
@@ -253,10 +246,10 @@ def _run_prepare_stage(
             reuse=reuse,
         )
 
-    from boltzscan.predict.runners import engine_for_model
+    from boltzscan.predict.runners import model_requires_msa
 
     msa_dir = out_dir / 'msa'
-    requires_msa = engine_for_model(model) == 'boltz'
+    requires_msa = model_requires_msa(model)
     if requires_msa:
         from boltzscan.msa import DEFAULT_MSA_SERVER_URL, run_msa
 
@@ -373,7 +366,7 @@ def _run_predict_stage(*, out_dir, crop, model, seed):
                 model=model,
                 input_dir=input_dir,
                 configuration=(
-                    f'boltzscan_{model}' if model in {'boltz1_ode', 'boltz2_ode'}
+                    f'boltzscan_{model}' if model.endswith(('_ode', '_cuda'))
                     else 'native_default'
                 ),
             ),
@@ -403,89 +396,69 @@ def _run_predict_stage(*, out_dir, crop, model, seed):
         print(f"Prediction wash ({wash_mode}) -> {washed.method_root}")
 
 
-def _score_prediction_root(out_dir, model):
-    from boltzscan.predict.runners import prediction_root_name
-
-    return Path(out_dir) / prediction_root_name(model)
-
-
-def score_tf_dna_run(*, out_dir, model=None, processes=1):
+def score_tf_dna_run(*, out_dir, model=None, processes=1, speed_kernel=False, require_mapping=False):
     """Score every available structural arm and project scores to promoter rows."""
-    from boltzscan.predict.runners import PREDICTION_MODELS, prediction_root_name
+    from boltzscan.predict.wash import discover_native_predictions
 
     out_dir = Path(out_dir)
     if not out_dir.is_dir():
         raise FileNotFoundError(f'Run directory not found: {out_dir}')
-    if model is None:
-        models = [
-            name for name in PREDICTION_MODELS
-            if (out_dir / prediction_root_name(name)).is_dir()
-        ]
-        if len(models) != 1:
-            found = ', '.join(models) if models else 'none'
-            raise ValueError(
-                f'Could not select one prediction model in {out_dir} (found: {found}). '
-                'Run `boltzscan wash` first or pass --model.'
-            )
-        model = models[0]
-
-    prediction_root = _score_prediction_root(out_dir, model)
-    if not prediction_root.is_dir():
-        raise FileNotFoundError(f'Prediction directory not found: {prediction_root}')
-    crop_arms = sorted(
-        (
-            child.name for child in prediction_root.iterdir()
-            if child.is_dir() and child.name.startswith('crop') and child.name[4:].isdigit()
-        ),
-        key=lambda name: int(name[4:]),
-    )
-    arms = (['full'] if (prediction_root / 'full').is_dir() else []) + crop_arms
+    model = select_model(model, speed_kernel, run_dir=out_dir)
+    directories = discover_native_predictions(out_dir, model)
+    published = out_dir / prediction_root_name(model)
+    if published.is_dir():
+        directories.update({p.name: p for p in published.iterdir() if p.is_dir()})
+    # The interface localizer serves cropping only. Standalone YAML input folders
+    # may have any other name, including names outside the production full/crop layout.
+    directories.pop('interface', None)
+    arms = sorted(directories, key=lambda name: (
+        name != 'full', int(name[4:]) if name.startswith('crop') and name[4:].isdigit() else 0, name
+    ))
     if not arms:
-        raise FileNotFoundError(
-            f'No full or crop<N> prediction arm found in {prediction_root}'
-        )
+        raise FileNotFoundError(f'No scoreable {model} predictions found in {out_dir}. Run predict first.')
     print(
         f'ipSAE protocol: model={model}, arms={"/".join(arms)}, '
         f'PAE cutoff=10, distance cutoff=10 A, CPU workers={processes}'
     )
     _run_score_stage_impl(
         out_dir=out_dir,
-        crop=int(crop_arms[0][4:]) if len(crop_arms) == 1 else None,
         processes=processes,
         model=model,
-        arms=arms,
+        directories={arm: directories[arm] for arm in arms},
+        require_mapping=require_mapping,
     )
     return model, tuple(arms)
 
 
-def _run_score_stage_impl(*, out_dir, crop, processes, model='esmfold2', arms=None):
+def _run_score_stage_impl(*, out_dir, processes, model, directories, require_mapping):
     from boltzscan.utils.ipsae_score import print_ipsae_warnings, score_ipsae_table
 
     out_dir = Path(out_dir)
-    prediction_root = _score_prediction_root(out_dir, model)
     scan_dir = out_dir / 'scan'
     model_inputs_path = scan_dir / 'filtered_model_scan_level_res.csv'
     mapping_path = scan_dir / 'filtered_promoter_scan_level_res.csv'
-    if not model_inputs_path.is_file() or not mapping_path.is_file():
-        raise FileNotFoundError(
-            'Model-input mapping tables are missing. Run `boltzscan run --stage prepare` first.'
-        )
+    if require_mapping:
+        for path in (model_inputs_path, mapping_path):
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing run mapping: {path}. Restore the scan tables or "
+                                        "use `boltzscan ipsae --run RUN` for standalone scoring.")
     results_dir = out_dir / 'results'
     results_dir.mkdir(parents=True, exist_ok=True)
-    mapping = pd.read_csv(mapping_path)
-    if arms is None:
-        arms = ('full',) if crop is None else (f'crop{crop}',)
-    for arm in arms:
-        prediction_dir = prediction_root / arm
+    mapping = pd.read_csv(mapping_path) if mapping_path.is_file() else None
+    for arm, prediction_dir in directories.items():
         model_score_path = results_dir / f'{arm}_model_input_ipsae.csv.gz'
         summary = score_ipsae_table(
             res_dir=prediction_dir,
-            score_file=model_inputs_path,
+            score_file=model_inputs_path if model_inputs_path.is_file() else None,
             output=model_score_path,
             id_col='model_id',
             processes=processes,
         )
         print_ipsae_warnings(summary.warnings)
+        print(f"ipSAE: {summary.scored_predictions}/{summary.total_predictions} "
+              f"model inputs scored -> {model_score_path}")
+        if mapping is None:
+            continue
         model_scores = pd.read_csv(model_score_path)
         score_columns = [
             'model_id', 'ipsae', 'ipsae_asym_min', 'boltz_iptm', 'ipsae_iptm',
@@ -509,17 +482,13 @@ def _run_score_stage_impl(*, out_dir, crop, processes, model='esmfold2', arms=No
         )
         promoter_score_path = results_dir / f'{arm}_promoter_level_ipsae.csv.gz'
         promoter_scores.to_csv(promoter_score_path, index=False, compression='gzip')
-        print(
-            f"ipSAE: {summary.scored_predictions}/{summary.total_predictions} model inputs scored; "
-            f"{len(promoter_scores)} promoter candidates written -> {promoter_score_path}"
-        )
+        print(f"{len(promoter_scores)} promoter candidates written -> {promoter_score_path}")
 
-    promoter_candidates_path = scan_dir / 'filtered_promoter_scan_level_res.csv'
     crop_arms = [
-        arm for arm in arms
+        arm for arm in directories
         if arm.startswith('crop') and arm[4:].isdigit()
     ]
-    if promoter_candidates_path.is_file() and 'full' in arms and len(crop_arms) == 1:
+    if mapping is not None and model_inputs_path.is_file() and 'full' in directories and len(crop_arms) == 1:
         from boltzscan.ranking import write_three_arm_score_tables
 
         ranking = write_three_arm_score_tables(
@@ -546,6 +515,7 @@ def _run_score_stage(*, out_dir, crop, processes, model='esmfold2'):
             out_dir=out_dir,
             processes=processes,
             model=model,
+            require_mapping=True,
         )
 
 
@@ -554,7 +524,7 @@ def run_tf_dna_workflow(
     tf_fasta,
     promoters,
     out_dir,
-    refs='data/pwms/_refs',
+    refs=None,
     pfam=None,
     exclude_species=(),
     collapse_clusters=True,
@@ -566,6 +536,7 @@ def run_tf_dna_workflow(
     seed=None,
     stage='all',
     reuse=False,
+    speed_kernel=False,
 ):
     """Run requested parts of the concise TF--DNA workflow.
 
@@ -577,13 +548,14 @@ def run_tf_dna_workflow(
     out_dir = Path(out_dir)
     stages = _selected_stages(stage)
     out_dir.mkdir(parents=True, exist_ok=True)
-    model, crop, seed = _resolve_run_settings(
+    model, crop, seed, backend_changed = _resolve_run_settings(
         out_dir,
         prepare='prepare' in stages,
         reuse=reuse,
         model=model,
         crop=crop,
         seed=seed,
+        speed_kernel=speed_kernel,
     )
     if 'prepare' in stages:
         if tf_fasta is None:
@@ -600,10 +572,10 @@ def run_tf_dna_workflow(
         raise ValueError('--crop must be a non-negative amino-acid flank')
     if dna_flank < 0:
         raise ValueError('--dna-flank must be non-negative')
-    from boltzscan.predict.runners import PREDICTION_MODELS
+    if 'predict' in stages:
+        from boltzscan.predict.readiness import check_backend
 
-    if model not in PREDICTION_MODELS:
-        raise ValueError(f"Unknown prediction model: {model}")
+        print(f"Prediction backend ready: {model} ({check_backend(model)})")
     exclude_species = _normalise_excluded_species(exclude_species)
 
     if 'prepare' in stages:
@@ -622,6 +594,7 @@ def run_tf_dna_workflow(
             model=model,
             reuse=reuse,
         )
+    if 'prepare' in stages or ('predict' in stages and backend_changed):
         config_path = _write_run_config(
             out_dir, model=model, crop=crop, seed=seed
         )
@@ -642,8 +615,6 @@ def run_tf_dna_workflow(
             processes=available_cpu_count(),
             model=model,
         )
-
-    from boltzscan.predict.runners import prediction_root_name
 
     return TfDnaRunSummary(
         out_dir=out_dir,

@@ -13,6 +13,7 @@ from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 import numpy as np
 import yaml
 
+from boltzscan.predict.scoring_files import scoring_paths, write_scoring_files
 
 _CHECKPOINTS = {"opendde_v1": "opendde.pt", "opendde_v2": "opendde_v2.pt"}
 _CHAINS = ("A", "B", "C")
@@ -103,12 +104,6 @@ def _runtime_command(stage, data_dir, device):
     return [resolved], {"executable": resolved}
 
 
-def _scoring_paths(destination, name):
-    stem = f"{name}_model_0"
-    return (destination / f"{stem}.cif", destination / f"pae_{stem}.npz",
-            destination / f"plddt_{stem}.npz", destination / f"confidence_{stem}.json")
-
-
 def _write_scoring_files(name, source, destination):
     """Align native residue PAE and atom pLDDT to the scorer's CIF order."""
     structure = source / f"{name}_sample_0.cif"
@@ -148,21 +143,12 @@ def _write_scoring_files(name, source, destination):
     if sorted(order) != [0, 1, 2]:
         raise ValueError(f"Invalid OpenDDE confidence chain indices for {name}")
 
-    destination.mkdir()
-    cif_path, pae_path, plddt_path, confidence_path = _scoring_paths(destination, name)
-    shutil.copyfile(structure, cif_path)
-    np.savez_compressed(pae_path, pae=pae[np.ix_(token_order, token_order)])
-    np.savez_compressed(plddt_path, plddt=plddt[representative_atoms])
-    pairs = native_pairs[np.ix_(order, order)]
-    confidence = {"engine": "opendde", "iptm": iptm, "ptm": ptm,
-                  "pair_chains_iptm": {i: dict(enumerate(row.tolist())) for i, row in enumerate(pairs)}}
-    confidence_path.write_text(json.dumps(confidence) + "\n")
+    write_scoring_files(destination, name, structure, pae[np.ix_(token_order, token_order)],
+                        plddt[representative_atoms], engine="opendde", iptm=iptm, ptm=ptm,
+                        pairs=native_pairs[np.ix_(order, order)])
 
 
-def run_opendde(input_dir, output, *, model, seed):
-    """Publish a complete arm only once all jobs have scoreable predictions."""
-    if seed is not None and not 0 <= seed < 2**32:
-        raise ValueError("OpenDDE seed must be between 0 and 4294967295")
+def opendde_settings(model):
     data = Path(os.environ.get("OPENDDE_ROOT_DIR", "~/.cache/opendde")).expanduser().resolve()
     checkpoint = data / "checkpoint" / _CHECKPOINTS[model]
     if not checkpoint.is_file():
@@ -170,6 +156,14 @@ def run_opendde(input_dir, output, *, model, seed):
     device = os.environ.get("BOLTZSCAN_OPENDDE_DEVICE", "auto")
     if device not in {"auto", "cuda", "cpu", "mps"}:
         raise ValueError(f"Invalid BOLTZSCAN_OPENDDE_DEVICE: {device!r}")
+    return data, checkpoint, device
+
+
+def run_opendde(input_dir, output, *, model, seed):
+    """Publish a complete arm only once all jobs have scoreable predictions."""
+    if seed is not None and not 0 <= seed < 2**32:
+        raise ValueError("OpenDDE seed must be between 0 and 4294967295")
+    data, checkpoint, device = opendde_settings(model)
 
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -196,7 +190,7 @@ def run_opendde(input_dir, output, *, model, seed):
             if metadata.is_file() and json.loads(metadata.read_text()) == parameters and all(
                 path.is_file()
                 for name in digests
-                for path in _scoring_paths(output / "predictions" / name, name)
+                for path in scoring_paths(output / "predictions" / name, name)
             ):
                 print(f"Reusing {len(digests)} completed {model} prediction(s)")
                 return 0

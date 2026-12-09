@@ -1,61 +1,44 @@
 # BoltzScan
 
-BoltzScan prioritizes candidate TF–DNA interactions by combining sequence readout
-(PWM transfer and FIMO) with shape readout (protein–DNA complex prediction and
-ipSAE). Its primary command is one reproducible, run-directory based workflow:
+BoltzScan ranks candidate transcription factor–promoter interactions using PWM
+transfer, FIMO motif scanning, structure prediction, and ipSAE. After the
+one-time installation, run it with two FASTA files from any working directory.
 
 ```bash
-boltzscan run \
-  --tf TF.fa \
-  --promoters promoters.fa \
-  --run RUN \
-  --refs data/pwms/_refs \
-  --exclude-species 'Rosa chinensis' \
-  --crop 20 \
-  --model esmfold2
+boltzscan run --tf TF.fa --promoters promoters.fa --run RUN
 ```
 
-`--run` is the only output path supplied by the user. BoltzScan owns every
-directory and filename below it. The command performs PWM transfer, promoter
-scanning, input preparation, structure prediction, and ipSAE ranking. With
-`--crop 20`, it first predicts one full-length TF–dsDNA complex per TF to locate
-the DNA-contacting interface, then predicts all candidates using that interface
-plus 20 amino acids of flank. Omit `--crop` to predict all candidates with the
-full-length TF. Use `boltzscan run --help` for the complete interface.
-
-The reusable PWM reference store defaults to `data/pwms/_refs`. Deployments
-that keep shared data elsewhere can pass `--refs /path/to/pwm_refs`; this path
-is read as a reference input and is not placed under or copied into `RUN`.
-The installed store owns the compact plant-TF Pfam library used by PWM mapping;
-users do not need to download the full multi-gigabyte Pfam-A database. A custom
-HMM remains possible with `--pfam /path/to/custom.hmm`.
+Open **`RUN/results/full_promoter_level_ipsae.csv.gz`** for the ranked promoter
+hits. The default model is ESMFold2. Add `--crop 20` to localize each TF's
+interface and use 20 amino acids of flank. The corresponding result is
+`RUN/results/crop20_promoter_level_ipsae.csv.gz`.
 
 ## Installation
 
-BoltzScan is currently installed from this repository. The command-line,
-PWM-transfer, FIMO, MSA, and scoring environment uses Python 3.11:
+For the default workflow, install Python 3.11, the ESMFold2 runtime, the PWM
+reference, and the external tools once.
 
 ```bash
 git clone https://github.com/huangyao110/boltzscan.git
 cd boltzscan
-
 conda create -n boltzscan python=3.11 -y
 conda activate boltzscan
-python -m pip install --upgrade pip
-python -m pip install -e .
-
-cd your_workdir
+python -m pip install -e '.[esmfold2]'
 boltzscan install-pwm-refs
 boltzscan doctor --fix
-boltzscan doctor
 ```
 
-`doctor` is read-only apart from its overwritten setup log. `doctor --fix`
-creates a pinned BLAST+/HMMER/MEME Suite toolchain under the user's BoltzScan data
-directory; it does not use `sudo`, change the active Conda environment, or edit
-shell startup files. FIMO is supplied by that runtime toolchain; no Python
-MEME wrapper is installed. Tomtom is included because `run --exclude-species`
-reclusters the retained PWMs to prevent target-species leakage.
+`doctor --fix` installs BLAST+, HMMER, and MEME Suite in a private toolchain,
+then checks the default prediction runtime. Use `boltzscan doctor --model MODEL`
+to check another backend, or add `-sk` to check its CUDA executable and device.
+A full `run` checks its selected backend before starting PWM transfer or FIMO.
+
+The PWM store is shared across projects. On Linux the default is
+`~/.local/share/boltzscan/pwms/_refs` and respects `XDG_DATA_HOME`.
+Set `BOLTZSCAN_HOME` to choose a different BoltzScan data root, or use
+`--refs /path/to/_refs` to select a particular store. Existing projects with
+`data/pwms/_refs` are recognized when the per-user store is absent. The store
+includes the compact plant-TF Pfam library.
 
 Override the managed location with `BOLTZSCAN_TOOL_DIR` or `doctor --tool-dir`.
 BoltzScan resolves an explicitly supplied executable first, then its managed
@@ -63,21 +46,14 @@ toolchain, then `PATH`.
 
 ### Install the structure-model runtimes
 
-The repository contains the inference-only Boltz and ESM source trees, while
-the root `pyproject.toml` exposes their heavy third-party dependencies as the
-`boltz` and `esmfold2` extras. The simplest setup is to install the model or
-models you need directly into the active `boltzscan` environment:
+For PWM/FIMO, standalone scoring, or the native CUDA executables, the base
+installation is sufficient on the Python side. Install the appropriate extra
+when running a Python prediction backend. Run one of these from the checkout.
 
 ```bash
-conda activate boltzscan
-
-# Install one runtime:
-python -m pip install -e '/path/to/boltzscan[boltz]'
-# or
-python -m pip install -e '/path/to/boltzscan[esmfold2]'
-
-# Install both runtimes:
-python -m pip install -e '/path/to/boltzscan[boltz,esmfold2]'
+python -m pip install -e .                  # base CLI
+python -m pip install -e '.[boltz]'         # Boltz or Boltz ODE
+python -m pip install -e '.[boltz,esmfold2]' # both Python backends
 ```
 
 If the machine requires a particular CUDA build, install the matching PyTorch
@@ -123,8 +99,7 @@ The v2 checkpoint is subject to the [OpenDDE-v2 Community License](https://githu
 
 ```bash
 boltzscan predict -i RUN/inputs/full -o RUN --model opendde_v2 --seed 42
-boltzscan wash --run RUN --model opendde_v2
-boltzscan ipsae --run RUN --model opendde_v2
+boltzscan ipsae --run RUN
 ```
 
 You can also select OpenDDE directly in `boltzscan run`, with or without
@@ -137,11 +112,63 @@ converted files via `opendde_v2_prediction/<arm>/`. Existing `boltz_iptm*`
 score columns contain the selected backend's native ipTM values. Use separate
 run roots to retain model-specific score tables for comparisons.
 
+### Native CUDA prediction
+
+`--speed_kernel` (short form `-sk`) selects colabfold-cuda on an NVIDIA GPU.
+Place it before or after any subcommand. It affects structure prediction and
+the selection of prediction outputs. Commands such as `promoter` and `msa`
+perform their usual processing. A new run uses the original model backend by
+default. Each CUDA backend predicts one sample with 200 scheduled
+diffusion steps using the port's quantized weights.
+
+| CLI selection | Executable and checkpoint | Trunk passes | Protein MSA in the input YAML |
+|---|---|---:|---|
+| `--model boltz2 -sk` | `cf-af3 --model=boltz2` | 4 | Required, A3M or Boltz CSV |
+| `--model esmfold2 -sk` | `cf-ef2 --model=ef2` (released ESMFold2 with ESM-C 6B) | 4 | Optional local A3M |
+| `--model opendde_v2 -sk` | `cf-af3 --model=opendde_v2` | 10 | Optional local A3M |
+
+Build the executables with `bash build.sh af3 ef2` in a recursive upstream
+checkout. Add them to `PATH` or set `BOLTZSCAN_CF_AF3` and `BOLTZSCAN_CF_EF2`
+to their respective paths. On first use, each executable downloads its own
+weights into `~/.cache/localfold`. Set `BOLTZSCAN_CF_WEIGHTS` to select a
+different cache directory. [Upstream source revision](https://github.com/sokrypton/colabfold-cuda/tree/11f29c46747a7c20627436b85bf5c46a70245545).
+
+OpenDDE-v2 uses the port's fast precision by default. On a shared GPU with
+limited free memory, `BOLTZSCAN_CF_OPENDDE_PRECISION=exact` selects the FP32
+CUDA path, which can fit short complexes by avoiding extra FP16 weight copies.
+Use a separate output directory when comparing the two precision settings.
+
+```bash
+boltzscan predict -i RUN/inputs/full -o RUN --model esmfold2 -sk --seed 42
+boltzscan ipsae --run RUN
+```
+
+`boltzscan run` saves the selected backend for later stages. To enable it on
+inputs already prepared with the same model, use
+`boltzscan run --run RUN --stage predict -sk`. The existing model names
+`boltz2_cuda`, `esmfold2_cuda` and `opendde_v2_cuda` remain valid aliases
+and identify the same result directories. Prediction and result commands use
+the explicit model, the saved run model, or the sole detected result, in that
+order. Selecting the saved model family retains its saved acceleration setting.
+`-sk` requests the CUDA backend and prefers CUDA results during discovery.
+With multiple matching models and no saved choice, pass `--model`. Use separate
+run roots when comparing final score tables.
+
+The adapter accepts sequence-only TF–dsDNA YAMLs. For the two optional-MSA
+backends, omit the protein MSA field or set it to `empty` to fold from the
+query alone. Native structures and confidence JSONs are under
+`<model>_results_<arm>/native/`. ESMFold2 produces PDB and per-residue pLDDT.
+The AF3 executable produces CIF and per-atom pLDDT. BoltzScan publishes CIF,
+residue-aligned PAE and pLDDT, and chain-pair ipTM for all three. Chain A is
+the TF and B/C are the DNA strands. The inference manifest maps model IDs to
+native files. Rerun the same command after an interruption to reuse completed
+predictions.
+
 ### Install the PWM reference
 
 `boltzscan install-pwm-refs` calls the system `wget` downloader from Python,
 downloads the built-in GitHub Release asset, verifies its fixed SHA256, and
-installs it at `data/pwms/_refs`. There is no separate manual `wget` step. If
+installs it in the per-user PWM store. If
 that directory already contains a reference store, add `--replace`; the old
 store is moved to a timestamped backup. Developers can override both `--url`
 and `--sha256` to test another release. The 2026-12-01 release contains 19,442
@@ -261,8 +288,9 @@ Boltz inputs receive a synchronously cropped A3M owned by the crop input
 directory. If an interface cannot be found, the command fails explicitly
 instead of silently falling back to the HMMER interval or the full protein.
 
-Select the predictor with `--model`. The choices are `esmfold2`, `boltz1`,
-`boltz2`, `boltz1_ode`, `boltz2_ode`, `opendde_v1`, and `opendde_v2`.
+Select the predictor with `--model`. The choices are `esmfold2`, `esmfold2_cuda`,
+`boltz1`, `boltz2`, `boltz2_cuda`, `boltz1_ode`, `boltz2_ode`, `opendde_v1`,
+`opendde_v2`, and `opendde_v2_cuda`.
 The main workflow uses `msa: empty` for ESMFold2 and OpenDDE. ESMFold2, Boltz1, and Boltz2 retain their
 native scientific inference defaults. `boltz1_ode` and `boltz2_ode` apply the
 same BoltzScan ODE protocol—two sampling steps and step scale 1.0—to the
@@ -463,6 +491,8 @@ uses ESMFold2 without MSA by default, and writes the result to
 to supply existing per-TF `0.a3m` alignments. All nine score columns use the
 `esmfold2_` prefix (for example, `ipsae` becomes `esmfold2_ipsae` and
 `boltz_iptm` becomes `esmfold2_iptm`); input metadata columns retain their names.
+With `refold-topk -sk`, the output filename includes
+`_esmfold2_cuda` before `.csv.gz`, so both backends' tables can be retained.
 Native predictions and selected
 inputs remain under `RUN/refold_topk/`; `RUN/refold-topk.log` uses the same
 command-log format as other BoltzScan commands. Failed or incomplete refolds
@@ -492,22 +522,19 @@ boltzscan wash --help              # publish native predictions as soft/hard vie
 boltzscan ipsae --help             # score existing prediction outputs
 ```
 
-The standalone scorer takes a complete run directory. It fixes both ipSAE
-cutoffs at 10, reuses existing calculations, detects the prediction model and
-whichever `full` or `crop<N>` candidate arm exists, and selects CPU concurrency
-automatically:
+To score your own TF–dsDNA YAMLs, put them in a directory (here `full/`) and run
 
 ```bash
+boltzscan predict -i full -o RUN
 boltzscan ipsae --run RUN
-boltzscan ipsae --run RUN --model boltz2  # only if RUN has multiple models
 ```
 
-It first writes one score per structural `model_id`, then joins those scores to
-every matching row in `filtered_promoter_scan_level_res.csv`. Final tables for
-the available structural arms and model-specific rankings are written under
-`RUN/results/`; model-level tables remain intermediate audit files. A production
-run contains either `full` or `crop<N>` candidate predictions; the auxiliary
-`interface` arm is ignored by scoring.
+Open `RUN/results/full_model_input_ipsae.csv.gz` for one row per predicted
+model. The input directory name determines the output prefix. The scorer
+reads native results directly and also accepts views published by `wash`.
+If `RUN/scan/filtered_promoter_scan_level_res.csv` is present, it joins each
+model's scores to its promoter hits and writes the promoter-level CSV as well.
+The auxiliary `interface` arm is reserved for crop localization.
 
 `hit2fasta` is an optional subset-export step. It reads the retained
 promoter-level scan table, maps its `motif_id` values back to TF IDs through

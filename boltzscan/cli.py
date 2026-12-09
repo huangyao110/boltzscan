@@ -5,6 +5,7 @@ Exposed as the `boltzscan` console script via pyproject.toml and as
 """
 import argparse
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from boltzscan.pwmmap.archive import (
     DEFAULT_REFERENCE_RELEASE_URL,
 )
 from boltzscan.predict.runners import PREDICTION_MODELS, available_cpu_count
+from boltzscan.predict.selection import select_model
+from boltzscan.toolchain import pwm_reference_dir
 from boltzscan.utils.boltz_input import write_fimo_model_yamls
 
 __author__ = 'HuangYao'
@@ -78,24 +81,27 @@ def _build_parser():
         help='Check BoltzScan dependencies and optionally install managed external tools',
         description=(
             'Inspect Python packages, external bioinformatics programs, PWM references, '
-            'and Pfam data. By default this command is read-only. Pass --fix to install '
+            'Pfam data, and the selected prediction runtime. Pass --fix to install '
             'a pinned BLAST+/HMMER/MEME Suite toolchain in a private BoltzScan directory without '
             'changing the active Python or Conda environment.'
         ),
         epilog=(
             'Examples:\n'
             '  boltzscan doctor\n'
-            '  boltzscan doctor --fix\n\n'
+            '  boltzscan doctor --fix\n'
+            '  boltzscan doctor --model opendde_v2 -sk\n\n'
             'The managed toolchain includes BLAST+, HMMER, FIMO, and Tomtom.'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument('-m', '--model', choices=PREDICTION_MODELS,
+        help='Check the selected prediction runtime (default: esmfold2)')
     p.add_argument('--fix', action='store_true',
         help='Install/update the external toolchain (never uses sudo)')
     p.add_argument('--tool-dir', default=None,
         help='Managed toolchain directory (default: user data dir; or BOLTZSCAN_TOOL_DIR)')
-    p.add_argument('--refs', default='data/pwms/_refs',
-        help='PWM reference directory to validate (default: data/pwms/_refs)')
+    p.add_argument('--refs', default=str(pwm_reference_dir()),
+        help='PWM reference directory to validate (default: per-user PWM store)')
     p.add_argument('--pfam', default=None,
         help='Override Pfam HMM; default: compact library from --refs or package')
 
@@ -124,8 +130,8 @@ def _build_parser():
         help='Promoter FASTA; record IDs are target-gene IDs (required only for prepare)')
     p.add_argument('-r', '--run', required=True,
         help='The only output path: BoltzScan owns every directory and filename below it')
-    p.add_argument('--refs', default='data/pwms/_refs',
-        help='PWM reference directory (default: data/pwms/_refs)')
+    p.add_argument('--refs', default=str(pwm_reference_dir()),
+        help='PWM reference directory (default: per-user PWM store)')
     p.add_argument('--pfam', default=None,
         help='Override the compact plant-TF Pfam HMM supplied by --refs')
     p.add_argument('--exclude-species', action='append', default=[],
@@ -170,6 +176,8 @@ def _build_parser():
         help='Existing full_model_input_ipsae.csv.gz or another model-input ipSAE CSV')
     p.add_argument('-k', '--top-k', type=int, default=20,
         help='Number of highest-ipSAE model inputs to refold per TF (default: 20)')
+    p.add_argument('-m', '--model', choices=('esmfold2', 'esmfold2_cuda'), default='esmfold2',
+        help='ESMFold2 backend for refolding (default: esmfold2)')
     p.add_argument('--seed', type=int, default=None,
         help='Optional ESMFold2 random seed (default: model native behavior)')
     p.add_argument('-p', '--processes', type=int, default=1,
@@ -182,8 +190,8 @@ def _build_parser():
         help='Publish prediction outputs in the shared method-named layout',
     )
     p.add_argument('-r', '--run', required=True, help='Run directory containing native predictions')
-    p.add_argument('-m', '--model', default='esmfold2', choices=PREDICTION_MODELS,
-        help='Prediction model whose native outputs will be published (default: esmfold2)')
+    p.add_argument('-m', '--model', default=None, choices=PREDICTION_MODELS,
+        help='Model to publish (default: saved model or the sole detected backend)')
     p.add_argument('--mode', default='soft', choices=['soft', 'hard'],
         help='soft: live relative symlinks; hard: real dirs with hard links/copy fallback')
     p.add_argument('--arms', nargs='+', default=None,
@@ -361,7 +369,7 @@ def _build_parser():
     # build-pwm-refs
     p = sub_parsers.add_parser('build-pwm-refs',
         help='Maintainer: download sources, build+cluster PWM refs, and package a release')
-    p.add_argument('--refs', default='data/pwms/_refs', help='Reference store dir (default: data/pwms/_refs)')
+    p.add_argument('--refs', default=str(pwm_reference_dir(install=True)), help='Reference store dir (default: per-user PWM store)')
     p.add_argument('-m', '--pfam', default=None,
         help='Full Pfam-A.hmm maintainer input; a compact runtime subset is generated')
     p.add_argument('-c', '--cpu', type=int, default=8)
@@ -392,8 +400,8 @@ def _build_parser():
             'Expected archive SHA256 '
             f'(default: built-in {DEFAULT_REFERENCE_RELEASE} checksum)'
         ))
-    p.add_argument('--refs', default='data/pwms/_refs',
-        help='Installation directory (default: data/pwms/_refs)')
+    p.add_argument('--refs', default=str(pwm_reference_dir(install=True)),
+        help='Installation directory (default: per-user PWM store)')
     p.add_argument('--replace', action='store_true',
         help='Move an existing store to _refs.backup_<timestamp> before installing')
 
@@ -438,7 +446,7 @@ Main outputs:
     )
     p.add_argument('-f', '--proteins', required=True, help='Species TF protein FASTA')
     p.add_argument('-o', '--output', required=True, help='Output dir, e.g. data/pwms/cm_pwms')
-    p.add_argument('--refs', default='data/pwms/_refs')
+    p.add_argument('--refs', default=str(pwm_reference_dir()))
     p.add_argument('--exclude-species', action='append', default=[],
         help='LOSO species removed before BLAST; repeat for multiple species')
     p.add_argument('--domtbl', default=None, help='Reuse a find-tf pfam.domtbl (else run hmmsearch)')
@@ -465,11 +473,14 @@ Main outputs:
         epilog=(
             'Examples:\n'
             '  boltzscan predict -i RUN/inputs/full -o RUN -m esmfold2\n'
+            '  boltzscan predict -i RUN/inputs/full -o RUN -m boltz2 -sk --seed 42\n'
+            '  boltzscan predict -i RUN/inputs/full -o RUN -m esmfold2 -sk --seed 42\n'
+            '  boltzscan predict -i RUN/inputs/full -o RUN -m opendde_v2 -sk --seed 42\n'
             '  boltzscan predict -i RUN/inputs/full -o RUN -m opendde_v2 --seed 42\n'
             '  boltzscan predict -i RUN/inputs/crop20 -o RUN -m boltz2 --seed 42\n\n'
             'All Boltz models require a matching local MSA for every protein; '
             'ESMFold2 and OpenDDE also accept no-MSA input. OpenDDE uses local A3M files when supplied.\n'
-            'Boltz resources are automatic: preprocessing uses available CPU cores; '
+            'Vendored Boltz preprocessing uses available CPU cores; '
             'the inference DataLoader uses 2 CPU workers.'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -477,8 +488,8 @@ Main outputs:
     p.add_argument('-i', '--input-dir', required=True, help='Directory of Boltz-style input YAMLs')
     p.add_argument('-o', '--output', required=True,
         help='Run root; inference keeps the engine-native output layout')
-    p.add_argument('-m', '--model', default='esmfold2', choices=PREDICTION_MODELS,
-        help='Prediction model (default: esmfold2)')
+    p.add_argument('-m', '--model', default=None, choices=PREDICTION_MODELS,
+        help='Prediction model (default: restored from RUN, then detected, then esmfold2)')
     p.add_argument('--seed', type=int, default=None,
         help='Optional random seed (default: model native behavior)')
 
@@ -487,25 +498,25 @@ Main outputs:
         'ipsae',
         help='Score a completed run and restore promoter-level results',
         description=(
-            'Calculate model-level TF-DNA ipSAE scores, then join them through '
+            'Score native or washed TF-DNA predictions. When scan mappings exist, join scores through '
             'model_id to every row in filtered_promoter_scan_level_res.csv. '
             'Chain A is the TF and chains B/C are the DNA duplex. Cutoffs, '
-            'available full/crop arms, cached results, and CPU concurrency are automatic.'
+            'available predictions, cached results, and CPU concurrency are automatic.'
         ),
         epilog=(
             'Examples:\n'
             '  boltzscan ipsae --run RUN\n'
             '  boltzscan ipsae --run RUN --model boltz2\n\n'
             'Usually --run is sufficient. Use --model only when RUN contains '
-            'prediction outputs from more than one model. Final files are written '
-            'under RUN/results/ at both model and promoter levels.'
+            'several models without a saved selection. Scores are written '
+            'under RUN/results/. Promoter scores require the scan mapping.'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument('-r', '--run', required=True,
-        help='Run directory containing scan/, <model>_prediction/, and results/')
+        help='Run directory containing native or washed predictions')
     p.add_argument('-m', '--model', choices=PREDICTION_MODELS, default=None,
-        help='Prediction model (default: auto-detect the only model in RUN)')
+        help='Prediction model (default: saved model or the sole detected backend)')
 
     p = sub_parsers.add_parser('report', help='Create a standalone HTML report for one TF')
     p.add_argument('-r', '--run', required=True, help='Completed BoltzScan run directory')
@@ -548,6 +559,13 @@ Main outputs:
     p.add_argument('-p', '--processes', type=int, default=1,
         help='Number of concurrent IPSAE calculations (default: 1)')
 
+    # Suppress the child default so it cannot overwrite a flag before the subcommand.
+    for command_parser in (parser, *sub_parsers.choices.values()):
+        command_parser.add_argument(
+            '-sk', '--speed_kernel', action='store_true',
+            default=False if command_parser is parser else argparse.SUPPRESS,
+            help='Use colabfold-cuda for esmfold2, boltz2 or opendde_v2 predictions and their results.',
+        )
     return parser
 
 
@@ -580,6 +598,8 @@ def _cmd_doctor(args):
             refs=args.refs,
             pfam=args.pfam,
             tool_dir=args.tool_dir,
+            model=args.model,
+            speed_kernel=args.speed_kernel,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(f'boltzscan doctor: {exc}') from None
@@ -604,17 +624,12 @@ def _cmd_run(args):
             dna_flank=args.dna_flank,
             crop=args.crop,
             model=args.model,
+            speed_kernel=args.speed_kernel,
             seed=args.seed,
             stage=args.stage,
             reuse=args.reuse,
         )
-    except (
-        FileExistsError,
-        FileNotFoundError,
-        ModuleNotFoundError,
-        RuntimeError,
-        ValueError,
-    ) as exc:
+    except (OSError, ImportError, RuntimeError, ValueError) as exc:
         raise SystemExit(f"boltzscan run: {exc}") from None
     print(f"Run directory: {summary.out_dir}")
 
@@ -626,6 +641,7 @@ def _cmd_wash(args):
         summary = wash_prediction_outputs(
             args.run,
             model=args.model,
+            speed_kernel=args.speed_kernel,
             mode=args.mode,
             arms=args.arms,
         )
@@ -681,9 +697,10 @@ def _cmd_find_interface(args):
             flank=args.flank,
             cutoff=args.cutoff,
             model=args.model,
+            speed_kernel=args.speed_kernel,
             seed=args.seed,
         )
-    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(f'boltzscan find-interface: {exc}') from None
     print(
         f'Found reusable interfaces for {summary.n_tfs} TF(s); wrote '
@@ -877,22 +894,25 @@ def _cmd_promoter(args):
 
 
 def _cmd_predict(args):
+    from boltzscan.predict.readiness import check_backend
     from boltzscan.predict.runners import native_prediction_dir, run_prediction
 
     try:
+        model = select_model(args.model, args.speed_kernel, run_dir=args.output)
+        check_backend(model)
         rc = run_prediction(
             input_dir=args.input_dir,
             out_dir=args.output,
-            model=args.model,
+            model=model,
             seed=args.seed,
         )
-        native_output = native_prediction_dir(args.input_dir, args.output, args.model)
-    except (OSError, RuntimeError, ValueError) as exc:
+        native_output = native_prediction_dir(args.input_dir, args.output, model)
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(f'boltzscan predict: {exc}') from None
     if rc != 0:
-        raise SystemExit(f"{args.model} prediction exited with code {rc}")
-    print(f"{args.model} native prediction done -> {native_output}")
-    print("Run `boltzscan wash --help` to publish the shared prediction layout.")
+        raise SystemExit(f"{model} prediction exited with code {rc}")
+    print(f"{model} native prediction done -> {native_output}")
+    print(f"Score predictions with: boltzscan ipsae --run {shlex.quote(str(args.output))} --model {model}")
 
 
 def _cmd_ipsae(args):
@@ -903,9 +923,10 @@ def _cmd_ipsae(args):
         score_tf_dna_run(
             out_dir=args.run,
             model=args.model,
+            speed_kernel=args.speed_kernel,
             processes=processes,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(f'boltzscan ipsae: {exc}') from None
 
 
@@ -916,6 +937,7 @@ def _cmd_refold_topk(args):
         refold_topk(
             args.input,
             top_k=args.top_k,
+            model=select_model(args.model, args.speed_kernel),
             seed=args.seed,
             processes=args.processes,
             msa_dir=args.msa_dir,

@@ -66,6 +66,17 @@ def default_data_root() -> Path:
     return base / "boltzscan"
 
 
+def pwm_reference_dir(explicit=None, *, install=False) -> Path:
+    """Use the per-user store for installs and recognize existing project stores."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    shared = default_data_root() / "pwms" / "_refs"
+    legacy = Path("data/pwms/_refs")
+    if not install and not (shared / "ref_index.tsv").is_file() and (legacy / "ref_index.tsv").is_file():
+        return legacy
+    return shared
+
+
 def managed_tool_root(tool_dir=None) -> Path:
     """Return the versioned managed-tool directory."""
     value = tool_dir or os.environ.get("BOLTZSCAN_TOOL_DIR")

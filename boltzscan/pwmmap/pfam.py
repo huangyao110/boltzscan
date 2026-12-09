@@ -18,6 +18,8 @@ import re
 import shutil
 import tempfile
 
+from boltzscan.toolchain import pwm_reference_dir
+
 
 RUNTIME_PFAM_DIR = "pfam"
 RUNTIME_PFAM_NAME = "plant_tf_pfam.hmm"
@@ -275,7 +277,7 @@ def install_packaged_runtime_pfam(refs_dir: str | Path) -> RuntimePfamSummary:
 
 
 def resolve_runtime_pfam(
-    refs_dir: str | Path = "data/pwms/_refs",
+    refs_dir: str | Path | None = None,
     explicit: str | Path | None = None,
 ) -> Path:
     """Resolve explicit HMM, reference-owned subset, then packaged subset."""
@@ -285,6 +287,7 @@ def resolve_runtime_pfam(
             raise FileNotFoundError(f"Pfam HMM not found: {path}")
         return path.resolve()
 
+    refs_dir = pwm_reference_dir(refs_dir)
     refs_hmm, refs_manifest = runtime_pfam_paths(refs_dir)
     if refs_hmm.exists() or refs_manifest.exists():
         return validate_runtime_pfam(refs_hmm, refs_manifest).hmm.resolve()

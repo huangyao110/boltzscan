@@ -74,3 +74,21 @@ def test_wash_rejects_a_model_name_that_conflicts_with_native_metadata(tmp_path)
     with pytest.raises(ValueError, match='not requested model=boltz1'):
         wash_prediction_outputs(run, model='boltz1')
     assert not (run / 'boltz1_prediction' / 'full').exists()
+
+
+@pytest.mark.parametrize('mode', ['soft', 'hard'])
+def test_unlabelled_legacy_output_is_resolved_from_wash(tmp_path, mode):
+    from boltzscan.predict.selection import select_model
+
+    _native_prediction(tmp_path, 'boltz_results_full')
+    with pytest.raises(ValueError, match="Pass --model"):
+        select_model(run_dir=tmp_path)
+    wash_prediction_outputs(tmp_path, model='boltz2_ode', mode=mode)
+    assert select_model(run_dir=tmp_path) == 'boltz2_ode'
+
+
+def test_explicit_boltz_variant_only_publishes_its_own_arms(tmp_path):
+    for arm, model in [('full', 'boltz2'), ('crop20', 'boltz2_ode')]:
+        source, _ = _native_prediction(tmp_path, f'boltz_results_{arm}')
+        (source.parent / 'inference_parameters.json').write_text(json.dumps({'model': model}))
+    assert wash_prediction_outputs(tmp_path, model='boltz2_ode').arms == ('crop20',)
