@@ -24,11 +24,10 @@ from boltz.data.module.inference import BoltzInferenceDataModule
 from boltz.data.module.inferencev2 import Boltz2InferenceDataModule
 from boltz.data.mol import load_canonicals
 from boltz.data.msa.mmseqs2 import run_mmseqs2
-from boltz.data.parse.a3m import parse_a3m
-from boltz.data.parse.csv import parse_csv
+from boltz.data.msa.cache import processed_msa_id
 from boltz.data.parse.fasta import parse_fasta
 from boltz.data.parse.yaml import parse_yaml
-from boltz.data.types import MSA, Manifest, Record
+from boltz.data.types import Manifest, Record
 from boltz.data.write.writer import BoltzAffinityWriter, BoltzWriter
 from boltz.model.models.boltz1 import Boltz1
 from boltz.model.models.boltz2 import Boltz2
@@ -341,7 +340,14 @@ def filter_inputs_structure(
     # Check if existing predictions are found (only top-level prediction folders)
     pred_dir = outdir / "predictions"
     if pred_dir.exists():
-        existing = {d.name for d in pred_dir.iterdir() if d.is_dir()}
+        existing = set()
+        for folder in pred_dir.iterdir():
+            if folder.is_dir():
+                stem = f"{folder.name}_model_0"
+                files = (f"{stem}.cif", f"confidence_{stem}.json",
+                         f"plddt_{stem}.npz", f"pae_{stem}.npz")
+                if all((folder / f).is_file() and (folder / f).stat().st_size for f in files):
+                    existing.add(folder.name)
     else:
         existing = set()
 
@@ -600,31 +606,8 @@ def process_input(  # noqa: C901, PLR0912, PLR0915, D103
         # Parse MSA data
         msas = sorted({c.msa_id for c in target.record.chains if c.msa_id != -1})
         msa_id_map = {}
-        for msa_idx, msa_id in enumerate(msas):
-            # Check that raw MSA exists
-            msa_path = Path(msa_id)
-            if not msa_path.exists():
-                msg = f"MSA file {msa_path} not found."
-                raise FileNotFoundError(msg)  # noqa: TRY301
-
-            # Dump processed MSA
-            processed = processed_msa_dir / f"{target_id}_{msa_idx}.npz"
-            msa_id_map[msa_id] = f"{target_id}_{msa_idx}"
-            if not processed.exists():
-                # Parse A3M
-                if msa_path.suffix == ".a3m":
-                    msa: MSA = parse_a3m(
-                        msa_path,
-                        taxonomy=None,
-                        max_seqs=max_msa_seqs,
-                    )
-                elif msa_path.suffix == ".csv":
-                    msa: MSA = parse_csv(msa_path, max_seqs=max_msa_seqs)
-                else:
-                    msg = f"MSA file {msa_path} not supported, only a3m or csv."
-                    raise RuntimeError(msg)  # noqa: TRY301
-
-                msa.dump(processed)
+        for msa_id in msas:
+            msa_id_map[msa_id] = processed_msa_id(Path(msa_id), processed_msa_dir, max_msa_seqs)
 
         # Modify records to point to processed MSA
         for c in target.record.chains:

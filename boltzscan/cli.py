@@ -518,10 +518,24 @@ Main outputs:
     p.add_argument('-m', '--model', choices=PREDICTION_MODELS, default=None,
         help='Prediction model (default: saved model or the sole detected backend)')
 
+    p = sub_parsers.add_parser('benchmark', help='Compare two prediction runs or score tables')
+    p.add_argument('-i', '--input-dir', help='Prepared YAML directory for two timed runs')
+    p.add_argument('-o', '--output', required=True, help='Benchmark output directory')
+    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, default='esmfold2',
+                   help='Reference model for timed runs')
+    p.add_argument('--compare-model', choices=PREDICTION_MODELS,
+                   help='Second model, defaults to the reference. -sk accelerates the second run.')
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--top-k', type=int, default=20)
+    p.add_argument('-p', '--processes', type=int, default=min(8, available_cpu_count()))
+    p.add_argument('--reference', help='Existing reference model-score CSV or CSV.gz')
+    p.add_argument('--candidate', help='Existing candidate model-score CSV or CSV.gz')
+
     p = sub_parsers.add_parser('report', help='Create a standalone HTML report for one TF')
     p.add_argument('-r', '--run', required=True, help='Completed BoltzScan run directory')
     p.add_argument('--tf', required=True, help='TF identifier as it appears in tf_name')
     p.add_argument('-o', '--output', default=None, help='HTML output path (default: RUN/reports/TF.html)')
+    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, help='Scored model for this report')
     p.add_argument('--arm', default='auto', help='Structural arm: auto, full, crop20, etc. (default: auto)')
     p.add_argument('--promoters', default=None, help='Promoter FASTA with BoltzScan genomic metadata headers')
 
@@ -561,7 +575,13 @@ Main outputs:
 
     # Suppress the child default so it cannot overwrite a flag before the subcommand.
     for command_parser in (parser, *sub_parsers.choices.values()):
-        command_parser.add_argument(
+        speed = command_parser.add_mutually_exclusive_group()
+        speed.add_argument(
+            '--no-speed-kernel', '--no_speed_kernel', dest='speed_kernel',
+            action='store_const', const=None, default=argparse.SUPPRESS,
+            help='Select the original backend even if the run previously used -sk.',
+        )
+        speed.add_argument(
             '-sk', '--speed_kernel', action='store_true',
             default=False if command_parser is parser else argparse.SUPPRESS,
             help='Use colabfold-cuda for esmfold2, boltz2 or opendde_v2 predictions and their results.',
@@ -947,11 +967,33 @@ def _cmd_refold_topk(args):
         raise SystemExit(f'boltzscan refold-topk: {exc}') from None
 
 
+def _cmd_benchmark(args):
+    import json
+    from boltzscan.benchmark import benchmark
+
+    try:
+        candidate = select_model(args.compare_model or args.model, args.speed_kernel)
+        result = benchmark(
+            args.output, inputs=args.input_dir, reference=args.reference, candidate=args.candidate,
+            model=args.model, compare_model=candidate, seed=args.seed,
+            top_k=args.top_k, processes=args.processes,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(f'boltzscan benchmark: {exc}') from None
+    print(json.dumps(result["overall"], indent=2))
+    if "speedup" in result:
+        repeat = result["reference"]["model"] == result["candidate"]["model"]
+        label = "First / repeat prediction time" if repeat else "Prediction speedup"
+        print(f"{label}: {result['speedup']:.2f}x")
+    print(f"Benchmark results: {args.output}")
+
+
 def _cmd_report(args):
     from boltzscan.report import write_tf_report
     try:
         output = write_tf_report(
-            args.run, args.tf, args.output, arm=args.arm, promoters=args.promoters
+            args.run, args.tf, args.output, arm=args.arm, promoters=args.promoters,
+            model=args.model, speed_kernel=args.speed_kernel
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         raise SystemExit(f'boltzscan report: {exc}') from None
@@ -1034,6 +1076,7 @@ _DISPATCH = {
     'predict': _cmd_predict,
     'ipsae': _cmd_ipsae,
     'refold-topk': _cmd_refold_topk,
+    'benchmark': _cmd_benchmark,
     'report': _cmd_report,
     'txt2meme': _cmd_txt2meme,
     'valid': _cmd_valid,

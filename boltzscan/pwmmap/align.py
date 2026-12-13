@@ -29,12 +29,12 @@ def resolve_blast_bins(blastp=None, makeblastdb=None):
 
 
 def _pfam_of(seq_id):
-    parts = seq_id.split("__")
+    parts = seq_id.rsplit("__", 2)
     return parts[1] if len(parts) >= 2 else ""
 
 
 def _tf_of(seq_id):
-    return seq_id.split("__")[0]
+    return seq_id.rsplit("__", 2)[0]
 
 
 def make_blast_db(ref_dbd_fasta, db_path, makeblastdb):

@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from boltzscan.artifacts import read_table, sha256
+
 from boltzscan.predict.runners import native_prediction_dir, run_prediction
 from boltzscan.utils.boltz_input import (
     _build_msa_dct,
@@ -105,7 +107,7 @@ def _work_dir(source: Path, selected: pd.DataFrame, top_k: int, seed: int | None
         'source': str(source.resolve()),
         'selected': selected[['model_id', 'tf_seq', 'canonical_dsdna']].to_dict('records'),
         'seed': seed,
-        'msa_paths': msa_paths,
+        'msa': {tf: sha256(path) for tf, path in (msa_paths or {}).items()},
     }
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:12]
     root = source.parent.parent if source.parent.name == 'results' else source.parent
@@ -134,7 +136,7 @@ def refold_topk(
         raise FileNotFoundError(f'Input score table not found: {source}')
     if processes < 1:
         raise ValueError('--processes must be at least 1')
-    table = pd.read_csv(source)
+    table = read_table(source)
     selected = _select_topk(table, top_k)
     msa_paths = _msa_paths(selected, msa_dir)
     work_dir = _work_dir(source, selected, top_k, seed, msa_paths)
@@ -174,7 +176,7 @@ def refold_topk(
         processes=processes,
     )
     print_ipsae_warnings(summary.warnings)
-    scored = pd.read_csv(staged_score)
+    scored = read_table(staged_score)
     if (len(scored) != len(selected) or
             set(scored['model_id']) != expected or
             scored['ipsae'].isna().any()):

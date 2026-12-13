@@ -16,6 +16,8 @@ Usage (esmfold2 env python):
       [--seed N]
 """
 import argparse
+from collections import OrderedDict
+import tempfile
 import json
 import os
 import sys
@@ -28,6 +30,49 @@ DEFAULT_ESMFOLD2 = os.environ.get(
     "BOLTZSCAN_ESMFOLD2_WEIGHTS", "biohub/ESMFold2")
 DEFAULT_ESMC = os.environ.get(
     "BOLTZSCAN_ESMC_WEIGHTS", "biohub/ESMC-6B")
+
+
+class _ProteinStateCache:
+    """Worker-local CPU LRU, scoped to a single frozen ESM-C and precision."""
+
+    def __init__(self, encode, max_bytes):
+        self.encode = encode
+        self.max_bytes = max_bytes
+        self.entries = OrderedDict()
+        self.size = self.hits = self.misses = 0
+
+    def __call__(self, input_ids, asym_id, residue_index, mol_type, tok_mask):
+        import torch
+
+        args = input_ids, asym_id, residue_index, mol_type, tok_mask
+        if input_ids.shape[0] != 1 or self.max_bytes <= 0:
+            return self.encode(*args)
+        # Match compute_lm_hidden_states: only unmasked protein tokens enter
+        # ESM-C. Include every residue key, even if a token is repeated.
+        mask = (mol_type == 0) & tok_mask.bool()
+        positions = torch.stack([x[mask] for x in args[:3]], dim=1)
+        key = (positions.dtype, positions.cpu().numpy().tobytes())
+        if key in self.entries:
+            self.hits += 1
+            self.entries.move_to_end(key)
+            protein = self.entries[key]
+            result = torch.zeros((*mask.shape, *protein.shape[1:]),
+                                 dtype=protein.dtype, device=input_ids.device)
+            result[mask] = protein.to(input_ids.device)
+            return result
+
+        self.misses += 1
+        result = self.encode(*args)
+        size = positions.shape[0] * result[0, 0].numel() * result.element_size()
+        if 0 < size <= self.max_bytes:
+            while self.size + size > self.max_bytes:
+                _, old = self.entries.popitem(last=False)
+                self.size -= old.numel() * old.element_size()
+            # Copy to host before selecting residues, avoiding a second large
+            # hidden-state allocation on an already crowded GPU.
+            self.entries[key] = result.detach().cpu()[mask.cpu()]
+            self.size += size
+        return result
 
 
 def _build_input(yaml_path):
@@ -156,28 +201,39 @@ def main():
     except ImportError:
         pass
 
+    yamls = sorted(Path(args.input_dir).glob("*.yaml"))
+    if not yamls:
+        sys.exit(f"no .yaml inputs under {args.input_dir}")
+    pred_root = Path(args.predictions_dir) if args.predictions_dir else Path(args.out_dir) / "predictions"
+    pred_root.mkdir(parents=True, exist_ok=True)
+    pending = [y for y in yamls if not all(
+        path.is_file() and path.stat().st_size for path in _artifact_paths(pred_root / y.stem, y.stem)
+    )]
+    if not pending:
+        print(f"[esmfold] reusing all {len(yamls)} predictions", file=sys.stderr)
+        return
+
     import torch
     from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
     from esm.models.esmfold2.processor import ESMFold2InputBuilder
 
-    yamls = sorted(Path(args.input_dir).glob("*.yaml"))
-    if not yamls:
-        sys.exit(f"no .yaml inputs under {args.input_dir}")
     print(f"[esmfold] {len(yamls)} inputs; loading ESMFold2 ...", file=sys.stderr)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = ESMFold2Model.from_pretrained(args.weights, load_esmc=False).to(device).eval()
     model.load_esmc(args.esmc_weights)
     builder = ESMFold2InputBuilder()
 
-    pred_root = Path(args.predictions_dir) if args.predictions_dir else Path(args.out_dir) / "predictions"
-    pred_root.mkdir(parents=True, exist_ok=True)
-    n_ok = n_fail = 0
-    for y in yamls:
+    limit = int(os.environ.get("BOLTZSCAN_ESMC_CACHE_MB", "512")) * 1024**2
+    encoder = getattr(model, "_compute_lm_hidden_states", None)
+    cache = None
+    if encoder is not None and limit > 0 and len(pending) > 1:
+        cache = _ProteinStateCache(encoder, limit)
+        model._compute_lm_hidden_states = cache
+
+    n_ok, n_fail = len(yamls) - len(pending), 0
+    for y in pending:
         name = y.stem
         outd = pred_root / name
-        if all(path.exists() for path in _artifact_paths(outd, name)):
-            n_ok += 1
-            continue
         try:
             inp = _build_input(y)
             fold_kwargs = {"complex_id": name}
@@ -186,13 +242,19 @@ def main():
             res = builder.fold(model, inp, **fold_kwargs)
             if isinstance(res, list):
                 res = res[0]
-            outd.mkdir(parents=True, exist_ok=True)
-            _write_artifacts(res, name, outd)
+            with tempfile.TemporaryDirectory(dir=pred_root.parent) as work:
+                _write_artifacts(res, name, Path(work))
+                outd.mkdir(parents=True, exist_ok=True)
+                for path in _artifact_paths(work, name):
+                    path.replace(outd / path.name)
             n_ok += 1
             print(f"[esmfold] {name} iptm={_as_float(getattr(res, 'iptm', None))}", file=sys.stderr)
         except Exception:
             n_fail += 1
             print(f"[esmfold] FAILED {name}:\n{traceback.format_exc()}", file=sys.stderr)
+    if cache is not None:
+        print(f"[esmfold] ESM-C cache hits={cache.hits} misses={cache.misses} "
+              f"host_MiB={cache.size / 1024**2:.1f}", file=sys.stderr)
     print(f"[esmfold] done: {n_ok} ok, {n_fail} failed -> {pred_root}", file=sys.stderr)
     if n_fail:
         sys.exit(1)

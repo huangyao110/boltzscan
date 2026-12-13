@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
+from boltz.data.msa.cache import load_msa
 from boltz.data import const
 from boltz.data.crop.affinity import AffinityCropper
 from boltz.data.feature.featurizerv2 import Boltz2Featurizer
@@ -15,7 +16,6 @@ from boltz.data.mol import load_canonicals, load_molecules
 from boltz.data.pad import pad_to_max
 from boltz.data.tokenize.boltz2 import Boltz2Tokenizer
 from boltz.data.types import (
-    MSA,
     Input,
     Manifest,
     Record,
@@ -71,8 +71,7 @@ def load_input(
         msa_id = chain.msa_id
         # Load the MSA for this chain, if any
         if msa_id != -1:
-            msa = MSA.load(msa_dir / f"{msa_id}.npz")
-            msas[chain.chain_id] = msa
+            msas[chain.chain_id] = load_msa(msa_dir / f"{msa_id}.npz")
 
     # Load templates
     templates = None

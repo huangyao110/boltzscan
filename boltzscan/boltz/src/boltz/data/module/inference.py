@@ -7,12 +7,12 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader
 
+from boltz.data.msa.cache import load_msa
 from boltz.data import const
 from boltz.data.feature.featurizer import BoltzFeaturizer
 from boltz.data.pad import pad_to_max
 from boltz.data.tokenize.boltz import BoltzTokenizer
 from boltz.data.types import (
-    MSA,
     Connection,
     Input,
     Manifest,
@@ -62,8 +62,7 @@ def load_input(
         msa_id = chain.msa_id
         # Load the MSA for this chain, if any
         if msa_id != -1:
-            msa = np.load(msa_dir / f"{msa_id}.npz")
-            msas[chain.chain_id] = MSA(**msa)
+            msas[chain.chain_id] = load_msa(msa_dir / f"{msa_id}.npz")
 
     residue_constraints = None
     if constraints_dir is not None:

@@ -312,3 +312,17 @@ def test_crop_a3m_uses_query_residues_not_lowercase_insertions(tmp_path):
     assert [record.id for record in records] == ['query', 'hit', 'last_record']
     assert [str(record.seq) for record in records] == ['B-CD-E', 'B-CrD-sE', 'B-YD-Z']
     assert msa.read_a3m_query(output) == 'BCDE'
+
+
+def test_only_retained_distinct_proteins_query_service(tmp_path, monkeypatch):
+    fasta = tmp_path / "tf.fa"
+    fasta.write_text(">TF1\nACDEFG\n>TF2\nACDEFG\n>TF3\nAA\n")
+    _Session.archive = _result_archive(">query_0\nACDEFG\n>hit\nAC-EFG\n")
+    _Session.submissions = []
+    monkeypatch.setattr(msa.requests, "Session", _Session)
+    for server in ("https://a.test", "https://a.test", "https://b.test"):
+        result = msa.run_msa(fasta, tmp_path / "msa", server_url=server, record_ids={"TF1", "TF2"})
+        assert len(result.outputs) == result.requested == 2
+        assert result.outputs[0].read_bytes() == result.outputs[1].read_bytes()
+    assert len(_Session.submissions) == 2
+    assert not (tmp_path / "msa/TF3").exists()

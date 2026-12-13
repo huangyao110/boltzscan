@@ -5,7 +5,25 @@
     "revision": "cb04aeccdd480fd4db707f0bbafde538397fa2ac",
     "upstream": "https://github.com/jwohlwend/boltz",
     "source": "boltz/src/boltz",
-    "license": "boltz/LICENSE"
+    "license": "boltz/LICENSE",
+    "patches": [
+      {
+        "file": "boltz/src/boltz/main.py",
+        "scope": "Share processed MSA identifiers and skip only complete structure outputs"
+      },
+      {
+        "file": "boltz/src/boltz/data/msa/cache.py",
+        "scope": "Publish immutable content-addressed MSA files and bound decompressed worker caches"
+      },
+      {
+        "file": "boltz/src/boltz/data/module/inference.py",
+        "scope": "Read shared alignments for Boltz-1"
+      },
+      {
+        "file": "boltz/src/boltz/data/module/inferencev2.py",
+        "scope": "Read shared alignments for Boltz-2"
+      }
+    ]
   },
   "esm": {
     "version": "3.3.0",

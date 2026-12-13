@@ -35,15 +35,35 @@ def _check_cuda_device():
     raise RuntimeError("No visible NVIDIA CUDA device. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")
 
 
+def _memory_summary():
+    try:
+        probe = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=4, check=True,
+        )
+        cards = []
+        for line in probe.stdout.splitlines():
+            index, free, total = (int(n) for n in line.split(","))
+            cards.append(f"GPU {index} free {free}/{total} MiB")
+        return ", ".join(cards) or "memory unknown"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "memory unknown"
+
+
 def check_backend(model, *, read_only=False):
     engine = engine_for_model(model)
     if engine == "colabfold_cuda":
         from boltzscan.predict.colabfold_cuda import cuda_runtime
 
-        executable, _ = cuda_runtime(model)
+        executable, flags = cuda_runtime(model)
         _probe([str(executable), "--help"], "Check the colabfold-cuda build and shared libraries.")
         _check_cuda_device()
-        return str(executable)
+        from boltzscan.predict.provenance import cuda_weights
+
+        folder = Path(next(f.split("=", 1)[1] for f in flags if f.startswith("--weights-dir=")))
+        weights = cuda_weights(model, folder)
+        local = ", ".join(name for name, info in weights.items() if info) or "none detected"
+        return f"{executable}, local weight files: {local}, {_memory_summary()}"
     if engine == "opendde":
         from boltzscan.predict.opendde import _runtime_command, opendde_settings
 

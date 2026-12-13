@@ -54,33 +54,18 @@ def filter_fimo_by_seq_and_overlap(df, overlap_threshold=0.0, extend_range=5):
 
     # Expanded flanks define the modeled DNA window, not whether two FIMO
     # cores are separate binding sites.
-    # ponytail: O(n²) per group — fine for typical FIMO sets; for tens of millions of
-    # rows, upgrade to interval tree / sweep-line.
-    print("正在进行物理重叠去重 (此步骤处理千万级数据较慢，请稍候)...")
-    keep_indices = []
-    grouped = data.groupby(['sequence_name', 'tf_name'], sort=False)
-
-    for count, (_, group) in enumerate(grouped, start=1):
-        g_data = group[['_core_start', '_core_stop']].values
-        g_indices = group.index.values
-        accepted_intervals = []
-
-        for i, (curr_start, curr_stop) in enumerate(g_data):
-            curr_len = curr_stop - curr_start
-            is_redundant = False
-            for acc_start, acc_stop in accepted_intervals:
-                overlap_len = min(curr_stop, acc_stop) - max(curr_start, acc_start)
-                if overlap_len > 0 and overlap_len / curr_len > overlap_threshold:
-                    is_redundant = True
-                    break
-            if not is_redundant:
-                accepted_intervals.append((curr_start, curr_stop))
-                keep_indices.append(g_indices[i])
-
-        if count % 10000 == 0:
-            print(f"已处理 {count}/{len(grouped)} 个 Group...", end='\r')
-
-    print("\n物理去重完成。")
+    # Preserve group and tie order without creating a DataFrame per promoter.
+    groups = {}
+    columns = ['sequence_name', 'tf_name', '_core_start', '_core_stop']
+    for idx, promoter, tf, start, stop in data[columns].itertuples(name=None):
+        accepted = groups.setdefault((promoter, tf), [])
+        for left, right, _ in accepted:
+            overlap = min(right, stop) - max(left, start)
+            if overlap > 0 and overlap / (stop - start) > overlap_threshold:
+                break
+        else:
+            accepted.append((start, stop, idx))
+    keep_indices = [idx for group in groups.values() for _, _, idx in group]
     result = data.loc[keep_indices].sort_values(
         by=['sequence_name', 'start', 'stop', 'motif_id'], kind='mergesort'
     ).drop(columns=['_core_start', '_core_stop'])

@@ -12,6 +12,11 @@ def scoring_paths(destination, name):
             destination / f"plddt_{stem}.npz", destination / f"confidence_{stem}.json")
 
 
+def complete(directory, name):
+    return all(path.is_file() and path.stat().st_size > 0
+               for path in scoring_paths(directory, name))
+
+
 def write_scoring_files(destination, name, structure, pae, plddt, *, engine, iptm, ptm, pairs):
     """Write arrays in CIF residue order, with pLDDT on the Boltz 0–1 scale."""
     destination.mkdir()

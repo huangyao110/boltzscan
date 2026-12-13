@@ -7,6 +7,9 @@ import re
 
 import pandas as pd
 
+from boltzscan.artifacts import read_manifest, read_table, sha256
+from boltzscan.predict.selection import select_model
+
 _PROMOTER_HEADER = re.compile(
     r"^(?P<gene>\S+)\s+promoter_cds_anchor\s+"
     r"(?P<chrom>[^:]+):(?P<start>\d+)-(?P<end>\d+)"
@@ -72,19 +75,17 @@ def _logo_svg(sequences: list[str], width: int = 900, height: int = 210) -> str:
     )
 
 
-def _score_table(run: Path, arm: str) -> tuple[Path, str]:
-    results = run / "results"
+def _score_table(results: Path, arm: str) -> tuple[Path, str]:
     if arm != "auto":
         path = results / f"{arm}_promoter_level_ipsae.csv.gz"
         if not path.is_file():
             raise FileNotFoundError(f"Promoter-level score table not found: {path}")
         return path, arm
-    full = results / "full_promoter_level_ipsae.csv.gz"
-    if full.is_file():
-        return full, "full"
     candidates = sorted(results.glob("*_promoter_level_ipsae.csv.gz"))
     if not candidates:
         raise FileNotFoundError(f"No promoter-level score table found under {results}")
+    if len(candidates) > 1:
+        raise ValueError("Multiple score tables. Select one with --arm.")
     path = candidates[0]
     return path, path.name.removesuffix("_promoter_level_ipsae.csv.gz")
 
@@ -136,7 +137,7 @@ def _add_pwm_provenance(rows: pd.DataFrame, run: Path) -> pd.DataFrame:
     path = run / "pwm" / "map_report.tsv"
     if not path.is_file() or not {"tf_name", "motif_id"}.issubset(rows.columns):
         return rows
-    provenance = pd.read_csv(path, sep="\t")
+    provenance = read_table(path, sep="\t")
     if not {"species_tf", "motif_id"}.issubset(provenance.columns):
         return rows
     provenance = provenance.rename(columns={"species_tf": "tf_name"})
@@ -154,12 +155,37 @@ def write_tf_report(
     output: str | Path | None = None,
     *,
     arm: str = "auto",
+    model: str | None = None,
+    speed_kernel: bool | None = False,
     promoters: str | Path | None = None,
 ) -> Path:
     """Write an HTML report and companion CSV for one TF in a completed run."""
     run = Path(run_dir)
-    source, selected_arm = _score_table(run, arm)
-    table = pd.read_csv(source)
+    if (run / ".preparing").exists():
+        raise ValueError("Preparation incomplete. Rerun prepare with --resume.")
+    results = run / "results"
+    expected_hashes = {}
+    snapshots = {p.parent.name: p for p in (run / "scores").glob("*/current.json")}
+    if snapshots:
+        if model is None and speed_kernel is False and len(snapshots) > 1:
+            raise ValueError("Multiple scored models. Select one with --model.")
+        if model is None and len(snapshots) == 1:
+            model = next(iter(snapshots))
+        model = select_model(model, speed_kernel, run_dir=run, config={})
+        if model not in snapshots:
+            raise ValueError(f"No published scores for {model}")
+        saved = read_manifest(snapshots[model])
+        revision = saved.get("revision", "")
+        expected_hashes = saved.get("outputs", {})
+        if not re.fullmatch("[0-9a-f]{20}", revision):
+            raise ValueError(f"Invalid score manifest for {model}")
+        results = snapshots[model].parent / revision
+    elif model or speed_kernel:
+        raise ValueError("Legacy scores lack model provenance. Run ipsae again before selecting a model.")
+    source, selected_arm = _score_table(results, arm)
+    if expected_hashes and expected_hashes.get(source.name) != sha256(source):
+        raise ValueError(f"Score table changed: {source}. Rerun scoring before generating a report.")
+    table = read_table(source)
     if "tf_name" not in table.columns:
         raise ValueError(f"Score table has no tf_name column: {source}")
     rows = table[table["tf_name"].astype(str) == str(tf)].copy()
@@ -173,7 +199,8 @@ def write_tf_report(
         rows = _add_genomic_coordinates(rows, promoters)
 
     safe_tf = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(tf)).strip("._") or "tf"
-    out = Path(output) if output else run / "reports" / f"{safe_tf}_{selected_arm}.html"
+    model_suffix = f"_{model}" if model else ""
+    out = Path(output) if output else run / "reports" / f"{safe_tf}_{selected_arm}{model_suffix}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     csv_path = out.with_suffix(".csv")
     rows.to_csv(csv_path, index=False)
@@ -198,7 +225,7 @@ def write_tf_report(
     )
     doc = f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>BoltzScan report: {title}</title>
 <style>:root{{--ink:#15202b;--muted:#68737d;--line:#dce2e7;--blue:#2463a9}}body{{font:14px system-ui,sans-serif;margin:0;color:var(--ink);background:#f5f7f8}}main{{max-width:1400px;margin:auto;background:white;padding:32px}}h1{{margin:0 0 5px}}h2{{margin-top:30px}}.note{{color:var(--muted)}}.cards{{display:flex;gap:12px;flex-wrap:wrap;margin:22px 0}}.card{{border:1px solid var(--line);border-radius:8px;padding:12px 18px;min-width:130px}}.card b{{display:block;font-size:22px;color:var(--blue)}}.logo{{width:100%;max-width:900px;border:1px solid var(--line);background:#fff}}.table-wrap{{overflow:auto;max-height:70vh;border:1px solid var(--line)}}table{{border-collapse:collapse;width:100%}}th,td{{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}}th{{background:#eef3f6;position:sticky;top:0}}tr:nth-child(even){{background:#fafbfc}}a{{color:var(--blue)}}</style></head><body><main>
-<h1>TF–DNA report: {title}</h1><p class="note">BoltzScan computational prediction · structural arm: {html.escape(selected_arm)} · source: {html.escape(source.name)}</p>
+<h1>TF–DNA report: {title}</h1><p class="note">BoltzScan computational prediction · {html.escape(model or "legacy")} · structural arm: {html.escape(selected_arm)} · source: {html.escape(source.name)}</p>
 <div class="cards"><div class="card"><b>{len(rows):,}</b>binding sites</div><div class="card"><b>{n_targets:,}</b>target genes</div><div class="card"><b>{max_ipsae:.3f}</b>maximum ipSAE</div><div class="card"><b>{median_ipsae:.3f}</b>median ipSAE</div></div>
 <h2>Site-frequency logo</h2>{logo}<p class="note">Retained DNA windows are oriented to the motif strand before counting bases; n={len(rows):,}.</p>
 <p><a download href="{html.escape(csv_path.name)}">Download the complete site table (CSV)</a></p>

@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from boltzscan.artifacts import read_table
+
 
 _STRUCTURE_METRICS = (
     'ipsae',
@@ -41,7 +43,7 @@ class ThreeArmRankingSummary:
 def _require_table(path: Path, label: str) -> pd.DataFrame:
     if not path.is_file():
         raise FileNotFoundError(f'Missing {label}: {path}')
-    table = pd.read_csv(path)
+    table = read_table(path)
     if table.empty:
         raise ValueError(f'{label} is empty: {path}')
     if 'candidate_id' not in table.columns:
@@ -98,6 +100,8 @@ def write_three_arm_score_tables(
     *,
     crop: int = 20,
     model: str = 'esmfold2',
+    results_dir: Path | None = None,
+    published_dir: Path | None = None,
 ) -> ThreeArmRankingSummary:
     """Write FIMO, FIMO+full, and FIMO+crop promoter rankings.
 
@@ -108,6 +112,7 @@ def write_three_arm_score_tables(
     """
 
     run_dir = Path(run_dir)
+    results_dir = run_dir / 'results' if results_dir is None else Path(results_dir)
     candidate_path = run_dir / 'scan' / 'filtered_promoter_scan_level_res.csv'
     if not candidate_path.is_file():
         candidate_path = run_dir / 'candidates' / 'promoter_candidates.csv.gz'
@@ -116,12 +121,12 @@ def write_three_arm_score_tables(
         'promoter candidate table',
     )
     full = _require_table(
-        run_dir / 'results' / 'full_promoter_level_ipsae.csv.gz',
+        results_dir / 'full_promoter_level_ipsae.csv.gz',
         'full promoter score table',
     )
     crop_arm = f'crop{crop}'
     crop_scores = _require_table(
-        run_dir / 'results' / f'{crop_arm}_promoter_level_ipsae.csv.gz',
+        results_dir / f'{crop_arm}_promoter_level_ipsae.csv.gz',
         f'{crop_arm} promoter score table',
     )
     _validate_candidate_universe(candidates, full, crop_scores)
@@ -211,7 +216,6 @@ def write_three_arm_score_tables(
     comparison['TF'] = comparison['tf_name']
     comparison['TG'] = comparison['sequence_name']
 
-    results_dir = run_dir / 'results'
     fimo_path = results_dir / 'fimo_only_scored.csv'
     full_path = results_dir / f'fimo_plus_{model}_scored.csv'
     crop_path = results_dir / f'fimo_plus_{crop_arm}_{model}_scored.csv'
@@ -306,6 +310,9 @@ def write_three_arm_score_tables(
             'comparison': str(comparison_path),
         },
     }
+    if published_dir is not None:
+        summary['files'] = {key: str(published_dir / Path(path).name)
+                            for key, path in summary['files'].items()}
     metadata_path.write_text(json.dumps(summary, indent=2) + '\n')
     return ThreeArmRankingSummary(
         fimo=fimo_path,

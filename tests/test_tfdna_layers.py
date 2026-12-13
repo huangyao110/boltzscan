@@ -239,7 +239,10 @@ def test_boltz_stage_runs_only_requested_arms(
             / f"boltz_results_{kwargs['input_dir'].name}"
             / 'predictions'
         )
-        native.mkdir(parents=True)
+        from boltzscan.predict.scoring_files import scoring_paths
+        (native / 'model').mkdir(parents=True)
+        for path in scoring_paths(native / 'model', 'model'):
+            path.write_bytes(b'fixture')
         (native / 'result.txt').write_text('native')
         return 0
 
@@ -311,8 +314,11 @@ def test_every_boltz_model_prepare_generates_msa_and_keeps_logs_at_run_root(
             'tf_seq': 'MPEPT',
             'canonical_dsdna': 'ATGC',
         }]).to_csv(model_level, index=False)
+        promoter_level = model_level.with_name('filtered_promoter_scan_level_res.csv')
+        promoter_level.write_text('model_id\nmodel_1\n')
         return SimpleNamespace(
             model_level=model_level,
+            promoter_level=promoter_level,
             n_promoter_candidates=3,
             n_model_inputs=2,
         )
@@ -468,3 +474,35 @@ def test_score_projection_restores_every_promoter_edge(tmp_path, monkeypatch, ar
     assert len(result) == 2
     assert set(result.TG) == {'promoter_gene_1', 'promoter_gene_2'}
     assert set(result.ipsae) == {0.77}
+
+
+def test_resume_retires_only_stale_prediction_artifacts(tmp_path):
+    table = pd.DataFrame([{"model_id": "m", "tf_name": "TF", "tf_seq": "MA", "canonical_dsdna": "AT"}])
+    scan = tmp_path / "mapping.csv"
+    scan.write_text("a")
+    manifest, previous = tfdna._refresh_inputs(tmp_path, SimpleNamespace(promoter_level=scan), table, None, False)
+    manifest.write_text(json.dumps(previous))
+    inputs = tmp_path / "inputs/full"
+    inputs.mkdir(parents=True)
+    original = tmp_path / "esmfold_results_full"
+    original.mkdir()
+    (original / "data.txt").write_text("old")
+    (tmp_path / "results").mkdir()
+    scan.write_text("b")
+    tfdna._refresh_inputs(tmp_path, SimpleNamespace(promoter_level=scan), table, None, False)
+    assert original.exists() and not (tmp_path / "results").exists()
+    table.loc[0, "tf_seq"] = "MM"
+    tfdna._refresh_inputs(tmp_path, SimpleNamespace(promoter_level=scan), table, None, False)
+    assert not original.exists()
+    assert next((tmp_path / ".history").glob("*/esmfold_results_full/data.txt")).read_text() == "old"
+
+
+def test_fasta_ids_do_not_collapse(tmp_path):
+    from boltzscan.pwmmap.align import _pfam_of, _tf_of
+    from boltzscan.utils.boltz_input import _read_fasta_to_str
+    assert _tf_of("X__Y__PF00001__1") == "X__Y"
+    assert _pfam_of("X__Y__PF00001__1") == "PF00001"
+    path = tmp_path / "input.fa"
+    path.write_text(">same\nMA\n>same\nMM\n")
+    with pytest.raises(ValueError, match="Duplicate FASTA"):
+        _read_fasta_to_str(path)

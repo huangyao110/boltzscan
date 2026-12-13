@@ -13,7 +13,8 @@ from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 import numpy as np
 import yaml
 
-from boltzscan.predict.scoring_files import scoring_paths, write_scoring_files
+from boltzscan.predict.checkpoint import checkpoint, job_output, publish_arm
+from boltzscan.predict.scoring_files import complete, write_scoring_files
 
 _CHECKPOINTS = {"opendde_v1": "opendde.pt", "opendde_v2": "opendde_v2.pt"}
 _CHAINS = ("A", "B", "C")
@@ -27,6 +28,7 @@ def _prepare_jobs(input_dir, stage, seed):
     batches = {"with_msa": [], "no_msa": []}
     staged_msas = {}
     digests = {}
+    chain_ids = {}
     inputs = stage / "inputs"
     inputs.mkdir()
     for path in sorted(Path(input_dir).glob("*.yaml")):
@@ -44,11 +46,14 @@ def _prepare_jobs(input_dir, stage, seed):
                 raise ValueError(f"Unsupported OpenDDE {entity} fields in {path}")
         protein = next(entry["protein"] for entry in spec["sequences"] if "protein" in entry)
         strands = []
+        source_ids = [protein["id"] if isinstance(protein["id"], str) else protein["id"][0]]
         for entry in spec["sequences"]:
             if "dna" in entry:
                 dna = entry["dna"]
                 copies = 1 if isinstance(dna["id"], str) else len(dna["id"])
                 strands.extend([dna["sequence"]] * copies)
+                source_ids.extend([dna["id"]] if isinstance(dna["id"], str) else dna["id"])
+        chain_ids[name] = source_ids
         protein_entry = {"sequence": protein["sequence"], "count": 1, "id": ["A"]}
         msa = protein.get("msa")
         digest = hashlib.sha256(source)
@@ -73,7 +78,7 @@ def _prepare_jobs(input_dir, stage, seed):
             job["modelSeeds"] = [seed]
         batches[batch].append(job)
         digests[name] = digest.hexdigest()
-    return batches, digests
+    return batches, digests, chain_ids
 
 
 def _runtime_command(stage, data_dir, device):
@@ -163,19 +168,19 @@ def run_opendde(input_dir, output, *, model, seed):
     """Publish a complete arm only once all jobs have scoreable predictions."""
     if seed is not None and not 0 <= seed < 2**32:
         raise ValueError("OpenDDE seed must be between 0 and 4294967295")
-    data, checkpoint, device = opendde_settings(model)
+    data, weights, device = opendde_settings(model)
 
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temporary:
         stage = Path(temporary)
-        batches, digests = _prepare_jobs(input_dir, stage, seed)
-        command, runtime = _runtime_command(stage, data, device)
-        stat = checkpoint.stat()
+        batches, digests, chain_ids = _prepare_jobs(input_dir, stage, seed)
+        command, runtime = _runtime_command(output.with_name(f".{output.name}.pending"), data, device)
+        stat = weights.stat()
         parameters = {
             "engine": "opendde", "model": model, "input_dir": str(Path(input_dir).resolve()),
             "output_dir": str(output / "predictions"), "msa_source": "input_yaml",
-            "parameters": {**runtime, "checkpoint": str(checkpoint),
+            "parameters": {**runtime, "checkpoint": str(weights),
                            "checkpoint_size": stat.st_size, "checkpoint_mtime_ns": stat.st_mtime_ns,
                            "seed": seed, "device": device, "samples": 1,
                            "sampling_steps": _SAMPLING_STEPS, "recycling_cycles": _RECYCLING_CYCLES,
@@ -183,49 +188,62 @@ def run_opendde(input_dir, output, *, model, seed):
                            "runtime_environment": {key: os.environ[key] for key in _RUNTIME_ENV if key in os.environ},
                            "msa_jobs": len(batches["with_msa"]),
                            "no_msa_jobs": len(batches["no_msa"])},
-            "input_sha256": digests,
+            "input_sha256": digests, "chain_ids": chain_ids,
         }
-        if output.exists():
-            metadata = output / "inference_parameters.json"
-            if metadata.is_file() and json.loads(metadata.read_text()) == parameters and all(
-                path.is_file()
-                for name in digests
-                for path in scoring_paths(output / "predictions" / name, name)
-            ):
-                print(f"Reusing {len(digests)} completed {model} prediction(s)")
+        with checkpoint(output, stage, parameters, digests) as pending:
+            if pending is None:
                 return 0
-            raise FileExistsError(f"Different or incomplete {model} results exist at {output}; use a new run directory")
+            status = _run_batches(pending, batches, command, data, device, model)
+            if not status:
+                publish_arm(pending, output, digests)
+            return status
 
-        env = {**os.environ, "OPENDDE_ROOT_DIR": str(data)}
-        predictions = stage / "predictions"
-        predictions.mkdir()
-        for batch, jobs in batches.items():
-            if not jobs:
+
+def _recover_job(stage, batch, name):
+    sources = list((stage / "native" / batch / name).glob("seed_*/predictions"))
+    if len(sources) != 1:
+        raise RuntimeError(f"OpenDDE did not produce one prediction for {name}. Check the prediction log.")
+    with job_output(stage, name) as destination:
+        _write_scoring_files(name, sources[0], destination)
+
+
+def _run_batches(stage, batches, command, data, device, model):
+    env = {**os.environ, "OPENDDE_ROOT_DIR": str(data)}
+    for batch, jobs in batches.items():
+        remaining = []
+        for job in jobs:
+            name = job["name"]
+            if complete(stage / "predictions" / name, name):
                 continue
-            job_file = f"inputs/{batch}.json"
-            (stage / job_file).write_text(json.dumps(jobs, indent=2) + "\n")
-            native = f"native/{batch}"
-            args = [*command, "pred", "-i", job_file, "-o", native, "-n", model,
-                    "--use_msa", str(batch == "with_msa").lower(), "--use_template", "false",
-                    "--use_rna_msa", "false", "--need_atom_confidence", "true",
-                    "--sample", "1", "--step", str(_SAMPLING_STEPS),
-                    "--cycle", str(_RECYCLING_CYCLES), "--dtype", _DTYPE, "--device", device]
-            print(f"[predict:opendde] {model}: {len(jobs)} job(s), {batch}", file=sys.stderr)
-            with subprocess.Popen(args, cwd=stage, env=env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, errors="replace") as process:
-                for line in process.stdout:
-                    print(line, end="", file=sys.stderr, flush=True)
-                if process.wait() != 0:
-                    return process.returncode
-            for job in jobs:
-                name = job["name"]
-                sources = list((stage / native / name).glob("seed_*/predictions"))
-                if len(sources) != 1:
-                    raise RuntimeError(f"OpenDDE did not produce one prediction for {name}; check the prediction log")
+            source = stage / "native" / batch / name
+            if source.exists():
                 try:
-                    _write_scoring_files(name, sources[0], predictions / name)
-                except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
-                    raise ValueError(f"Could not prepare OpenDDE scores for {name}: {exc}") from exc
-        (stage / "inference_parameters.json").write_text(json.dumps(parameters, indent=2) + "\n")
-        stage.rename(output)
+                    _recover_job(stage, batch, name)
+                    continue
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError):
+                    # Preserve interrupted files outside the next OpenDDE output tree.
+                    source.rename(Path(tempfile.mkdtemp(dir=stage, prefix=".partial-")) / name)
+            remaining.append(job)
+        jobs = remaining
+        if not jobs:
+            continue
+        job_file = f"inputs/{batch}.json"
+        (stage / job_file).write_text(json.dumps(jobs, indent=2) + "\n")
+        native = f"native/{batch}"
+        args = [*command, "pred", "-i", job_file, "-o", native, "-n", model,
+                "--use_msa", str(batch == "with_msa").lower(), "--use_template", "false",
+                "--use_rna_msa", "false", "--need_atom_confidence", "true",
+                "--sample", "1", "--step", str(_SAMPLING_STEPS),
+                "--cycle", str(_RECYCLING_CYCLES), "--dtype", _DTYPE, "--device", device]
+        print(f"[predict:opendde] {model}: {len(jobs)} job(s), {batch}", file=sys.stderr)
+        with subprocess.Popen(args, cwd=stage, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+            for line in process.stdout:
+                print(line, end="", file=sys.stderr, flush=True)
+            status = process.wait()
+        if status:
+            # Native files already written are recovered on the next invocation.
+            return status
+        for job in jobs:
+            _recover_job(stage, batch, job["name"])
     return 0

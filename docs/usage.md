@@ -127,8 +127,10 @@ and identify the same result directories. Prediction and result commands use
 the explicit model, the saved run model, or the sole detected result, in that
 order. Selecting the saved model family retains its saved acceleration setting.
 `-sk` requests the CUDA backend and prefers CUDA results during discovery.
-With multiple matching models and no saved choice, pass `--model`. Use separate
-run roots when comparing final score tables.
+With multiple matching models and no saved choice, pass `--model`.
+Use `--no-speed-kernel` to return to the native backend. A failed prediction
+leaves the previous backend selection intact. A CUDA run may change scores
+and candidate order. See [Benchmarking](#benchmarking) for paired checks.
 
 The adapter accepts sequence-only TF–dsDNA YAMLs. For the two optional-MSA
 backends, omit the protein MSA field or set it to `empty` to fold from the
@@ -138,7 +140,10 @@ The AF3 executable produces CIF and per-atom pLDDT. BoltzScan publishes CIF,
 residue-aligned PAE and pLDDT, and chain-pair ipTM for all three. Chain A is
 the TF and B/C are the DNA strands. The inference manifest maps model IDs to
 native files. Rerun the same command after an interruption to reuse completed
-predictions.
+predictions. After a partial GPU memory failure the next batch uses the
+observed completion count as its upper bound. CPU output conversion can
+overlap the next batch. Native OpenDDE also recovers completed jobs from a
+hidden pending directory. Keep it in place until the run finishes.
 
 ### Install the PWM reference
 
@@ -299,7 +304,14 @@ can also call the remote service directly; no Protenix installation is needed:
 boltzscan msa --fasta tf_proteins.fasta --output msa
 ```
 
-For each FASTA record this writes `msa/<protein_id>/0.a3m`. Existing matching
+During `run` only proteins with retained candidates are submitted. Identical
+sequences share one search per service configuration. Boltz shares parsed
+alignments across complexes and keeps up to two decompressed alignments per
+data worker. Native ESMFold2 caches protein-only ESM-C states in host memory
+within each prediction process. Set `BOLTZSCAN_ESMC_CACHE_MB=0` to disable
+this cache or choose a size in MiB (default 512).
+
+For each FASTA record the standalone command writes `msa/<protein_id>/0.a3m`. Existing matching
 A3M files are reused. Protenix is tried first; if it has not completed within
 10 minutes, or its requests/job fail, BoltzScan switches once to
 `https://api.colabfold.com`. ColabFold's UniRef and environmental alignments are
@@ -430,6 +442,20 @@ The published root uses the selected model name, such as `esmfold2_prediction`,
 biological interpretation and Y1H selection; the promoter table already carries
 the `model_id` needed to project one structural calculation back to every edge.
 
+### Resuming runs
+
+Repeat the preparation command with `--resume` to reuse matching PWM, FIMO
+and input files. Changing a scan threshold or promoter triggers a fresh scan.
+Changing only the DNA flank or overlap filter reuses verified raw hits.
+BoltzScan moves superseded generated directories into `RUN/.history/`.
+Runs created before these checks lack input fingerprints and may require
+repreparation. After an interrupted preparation, resume it before scoring.
+
+Native Boltz and ESMFold2 YAMLs must list protein A, DNA B and DNA C in
+that order. OpenDDE and CUDA normalize input IDs and record the mapping.
+Prediction resumes require matching inputs, model settings and weight
+metadata. Use a fresh directory for a different seed or checkpoint.
+
 ### Interpreting scores
 
 For each predicted complex, the TF is chain `A` and the two DNA strands are
@@ -450,6 +476,12 @@ The standard workflow writes one structural result pair for its active mode:
 corresponding `crop20_*` files. The interface-localizer predictions are never
 treated as promoter candidates. Exact dsDNA on different promoters remains as
 separate rows in the promoter-level table.
+
+Scoring requires a finite ipSAE for every expected model input. Changes to
+a structure, PAE, confidence, pLDDT or scoring code invalidate cached scores.
+Each successful run keeps a snapshot under `RUN/scores/MODEL/REVISION/` and
+updates `RUN/results/`. When several models or arms are available, select
+the report source explicitly with `--model` and `--arm`.
 
 To independently refold the strongest model inputs with ESMFold2, use the
 model-input score CSV directly:
@@ -477,6 +509,35 @@ completed ESMFold2 predictions. As with `predict`, set
 `BOLTZSCAN_ESMFOLD_PYTHON`, `BOLTZSCAN_ESMFOLD2_WEIGHTS`, and
 `BOLTZSCAN_ESMC_WEIGHTS` when using a separate inference environment or local
 weights.
+
+## Benchmarking
+
+Time two runs on the same prepared inputs with a shared seed. Use a fresh
+output directory. This example compares native Boltz-2 with its CUDA backend.
+
+```bash
+boltzscan benchmark -i RUN/inputs/full -o BENCH -m boltz2 -sk --seed 42
+```
+
+Omit `-sk` for a repeatability check or select the second backend with
+`--compare-model`. To compare existing model tables without running inference,
+use the following command.
+
+```bash
+boltzscan benchmark --reference full.csv.gz --candidate crop.csv.gz -o CHECK --top-k 20
+```
+
+`paired.csv` aligns scores by model ID. `summary.json` reports absolute
+errors, Spearman correlation and top-k overlap, including per-TF metrics
+when TF names are available. Ties are resolved by model ID. A constant
+ranking has no defined correlation. Timed runs include prediction and
+scoring times, throughput and sampled device-wide memory usage when
+`nvidia-smi` is available. Other processes contribute to that memory usage.
+CUDA runs also log each process in `batches.jsonl`. Timed runs record
+launches, retries and sampled device peaks for each batch. Failed-batch
+time includes any successful jobs within that batch. A short batch can
+finish between samples. Repeat measurements with comparable GPU load
+before inferring a speedup.
 
 ## Lower-level commands
 

@@ -413,3 +413,40 @@ def test_prediction_root_names_include_inference_method():
     assert runners.prediction_root_name('boltz2') == 'boltz2_prediction'
     assert runners.prediction_root_name('boltz1_ode') == 'boltz1_ode_prediction'
     assert runners.prediction_root_name('boltz2_ode') == 'boltz2_ode_prediction'
+
+
+def test_native_resume_checks_yaml_weights_seed_and_msa(tmp_path, monkeypatch):
+    from boltzscan.predict.scoring_files import scoring_paths
+    monkeypatch.setenv("BOLTZSCAN_ESMFOLD_PYTHON", sys.executable)
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    ckpt = weights / "model.safetensors"
+    monkeypatch.setenv("BOLTZSCAN_ESMFOLD2_WEIGHTS", str(weights))
+    inputs = tmp_path / "inputs/full"
+    msa = tmp_path / "tf.a3m"
+    msa.write_text(">q\nMPEPT\n")
+    yaml_path = _write_prediction_yaml(inputs, msa=msa)
+    calls = []
+
+    def predict(*args, **kwargs):
+        calls.append(1)
+        ckpt.write_bytes(b"first download")
+        folder = tmp_path / "esmfold_results_full/predictions/model"
+        folder.mkdir(parents=True, exist_ok=True)
+        for path in scoring_paths(folder, "model"):
+            path.write_bytes(b"fixture")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runners.subprocess, "run", predict)
+    for _ in range(2):
+        assert runners.run_prediction(inputs, tmp_path, "esmfold2", seed=42) == 0
+    assert len(calls) == 1
+    with pytest.raises(FileExistsError):
+        runners.run_prediction(inputs, tmp_path, "esmfold2", seed=43)
+    for file, changed in [(yaml_path, b"\n"), (msa, b">homolog\nMPDPT\n"), (ckpt, b"new")]:
+        original = file.read_bytes()
+        file.write_bytes(original + changed)
+        with pytest.raises(FileExistsError):
+            runners.run_prediction(inputs, tmp_path, "esmfold2", seed=42)
+        file.write_bytes(original)
+    assert len(calls) == 1

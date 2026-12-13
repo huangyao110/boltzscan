@@ -1,7 +1,7 @@
 """Adapter between vendored upstream Boltz and BoltzScan ODE variants.
 
-The wheel carries an unmodified, pinned Boltz inference source tree. Standard
-Boltz1/2 therefore use their native CLI defaults. This worker implements the
+The pinned Boltz inference tree shares processed MSAs across jobs. Standard
+Boltz1/2 use their native CLI defaults. This worker implements the
 project-owned ODE protocols without forking that CLI: it maps the public ODE
 name to its base family and replaces only that family's diffusion-parameter
 dataclass before entering the native Click command.

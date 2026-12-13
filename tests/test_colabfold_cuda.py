@@ -194,7 +194,13 @@ def test_interrupted_parent_recovers_completed_native_files(tmp_path, monkeypatc
     _input(full, "job", msa)
     monkeypatch.setenv("BOLTZSCAN_CF_AF3", "/bin/true")
 
+    weights = tmp_path / "weights"
+    monkeypatch.setenv("BOLTZSCAN_CF_WEIGHTS", str(weights))
+
     def interrupt_after_native_output(_args, *, cwd, **_kwargs):
+        checkpoint = weights / "af3am-boltz2/model.bin"
+        checkpoint.parent.mkdir(parents=True)
+        checkpoint.write_bytes(b"first download")
         _native_output(cwd / "native/job-0")
         raise KeyboardInterrupt()
 
@@ -203,3 +209,77 @@ def test_interrupted_parent_recovers_completed_native_files(tmp_path, monkeypatc
         run_prediction(full, tmp_path, "boltz2_cuda")
     assert not (tmp_path / "boltz2_cuda_results_full").exists()
     assert run_prediction(full, tmp_path, "boltz2_cuda") == 0
+
+
+def test_memory_pressure_shrinks_subsequent_windows(tmp_path, monkeypatch):
+    full = tmp_path / "inputs/full"
+    for i in range(5):
+        _input(full, f"case{i}", "empty")
+    windows = []
+
+    def launch(args, *, cwd, **kwargs):
+        batch = (cwd / args[-1].split("=", 1)[1]).read_text().splitlines()
+        windows.append(len(batch))
+        for line in batch[:2]:
+            _native_output((cwd / line.split()[0]).with_suffix(""))
+        process = MagicMock()
+        process.stdout = ["out of memory"] if len(batch) > 2 else []
+        process.wait.return_value = int(len(batch) > 2)
+        process.__enter__.return_value = process
+        return process
+
+    monkeypatch.setenv("BOLTZSCAN_CF_AF3", "/bin/true")
+    monkeypatch.setattr(colabfold_cuda.subprocess, "Popen", launch)
+    assert run_prediction(full, tmp_path, "opendde_v2_cuda", seed=9) == 0
+    assert windows == [5, 2, 1]
+    assert len(list((tmp_path / "opendde_v2_cuda_results_full/predictions").glob("*/*.cif"))) == 5
+
+
+def test_deep_alignments_limit_prefetch():
+    jobs = {n: {"lengths": [1024, 32, 32], "msa_depth": 8192} for n in range(40)}
+    assert colabfold_cuda._window_end(list(jobs), jobs, 0, 32) == 7
+    jobs[0]["msa_depth"] = 999999
+    assert colabfold_cuda._window_end(list(jobs), jobs, 0, 32) == 1
+
+
+@pytest.mark.parametrize("field", ["pae", "plddt"])
+def test_nonfinite_prediction_arrays_never_become_zero_scores(tmp_path, field):
+    stem = tmp_path / "fold"
+    _native_output(stem)
+    directory = tmp_path / "predictions/fold"
+    directory.parent.mkdir()
+    files = colabfold_cuda._native_files(stem, "boltz2_cuda")
+    colabfold_cuda._convert_prediction("fold", *files, [1, 1, 1], directory)
+    score_ipsae_table(directory.parent)
+    array = directory / f"{field}_fold_model_0.npz"
+    with np.load(array) as data:
+        values = data[field]
+    values.flat[0] = np.nan
+    np.savez(array, **{field: values})
+    with pytest.raises(ValueError, match="Non-finite"):
+        score_ipsae_table(directory.parent)
+
+
+@pytest.mark.parametrize(("message", "windows"), [
+    ("out of memory", [4, 2, 1]), ("cannot put a model.bin", [4]), ("invalid input", [4]),
+])
+def test_zero_progress_retry_is_bounded(tmp_path, monkeypatch, message, windows):
+    full = tmp_path / "inputs/full"
+    for n in range(4):
+        _input(full, f"case{n}", "empty")
+
+    def launch(args, *, cwd, **kwargs):
+        process = MagicMock()
+        process.stdout = [message]
+        process.wait.return_value = 1
+        process.__enter__.return_value = process
+        return process
+
+    monkeypatch.setenv("BOLTZSCAN_CF_AF3", "/bin/true")
+    monkeypatch.setattr(colabfold_cuda.subprocess, "Popen", launch)
+    assert run_prediction(full, tmp_path, "opendde_v2_cuda") == 1
+    log = tmp_path / ".opendde_v2_cuda_results_full.pending/batches.jsonl"
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [event["requested"] for event in events] == windows
+    assert sum(event["retry"] for event in events) == len(windows) - 1
+    assert all(event["completed"] == 0 for event in events)

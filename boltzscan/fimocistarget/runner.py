@@ -13,6 +13,9 @@ import subprocess
 import tempfile
 
 import pandas as pd
+
+from boltzscan.artifacts import (atomic_path, files_digest, read_manifest, read_table,
+                                 sha256, write_manifest)
 from Bio import SeqIO
 
 from boltzscan.toolchain import executable_version, resolve_executable
@@ -126,7 +129,7 @@ class _FimoScanner:
     @staticmethod
     def _read_fimo_tsv(path):
         try:
-            hits = pd.read_csv(path, sep='\t', comment='#')
+            hits = read_table(path, sep='\t', comment='#')
         except pd.errors.EmptyDataError:
             return pd.DataFrame(columns=_RAW_COLUMNS)
         hits = hits.rename(columns={
@@ -211,7 +214,8 @@ class _FimoScanner:
                 "FIMO found no hits; check the p-value threshold, motif files, "
                 "and promoter sequences"
             )
-        hits.to_csv(self.output_dir / RAW_FIMO_FILENAME, index=False)
+        with atomic_path(self.output_dir / RAW_FIMO_FILENAME) as staged:
+            hits.to_csv(staged, index=False)
         return hits
 
 
@@ -311,9 +315,25 @@ def run_fimo_scan(
         f"PWM mode: {'cluster representatives' if pwm_clustered else 'unclustered (explicit)'}"
     )
 
-    if reuse and raw_path.is_file():
+    cache = out_dir / '.fimo.json'
+    inputs = {
+        'schema': 1, 'promoters': sha256(target_fasta), 'proteins': sha256(tf_fasta),
+        'mapping': sha256(tf2pwms_path), 'motifs': files_digest(motif_dir, '*.meme'),
+        'threshold': pvalue_thresh, 'pseudocount': _MOTIF_PSEUDOCOUNT,
+        'max_scores': _MAX_STORED_SCORES, 'clustered': pwm_clustered,
+    }
+    filters = {'flank': dna_flank, 'overlap': overlap_thresh}
+    stored = read_manifest(cache) if reuse else {}
+    if (stored.get('inputs') == inputs and raw_path.is_file()
+            and stored.get('raw') == sha256(raw_path)):
         print(f"Reusing raw FIMO results: {raw_path}")
-        raw_hits = pd.read_csv(raw_path)
+        if (stored.get('filters') == filters and model_path.is_file() and promoter_path.is_file()
+                and stored.get('tables') == [sha256(promoter_path), sha256(model_path)]
+                and len(stored.get('counts', [])) == 3):
+            print(f"Reusing verified scan tables in {out_dir}")
+            return FimoScanSummary(out_dir, raw_path, promoter_path, model_path,
+                                   *stored['counts'], pwm_clustered)
+        raw_hits = read_table(raw_path)
     else:
         freqs = calculate_fasta_background(target_fasta)
         custom_bg = dict(zip('ACGT', freqs))
@@ -331,6 +351,7 @@ def run_fimo_scan(
             motif_filter=motif_filter,
         )
         raw_hits = scanner.run()
+        write_manifest(cache, {'inputs': inputs, 'raw': sha256(raw_path)})
 
     promoter_candidates = build_promoter_candidates_from_fimo(
         fimo_csv=raw_path,
@@ -346,9 +367,13 @@ def run_fimo_scan(
     promoter_export = promoter_candidates.drop(
         columns=['promoter_seq', 'tf_seq'], errors='ignore'
     )
-    promoter_export.to_csv(promoter_path, index=False)
-    model_inputs.to_csv(model_path, index=False)
+    for table, path in ((promoter_export, promoter_path), (model_inputs, model_path)):
+        with atomic_path(path) as staged:
+            table.to_csv(staged, index=False)
 
+    write_manifest(cache, {'inputs': inputs, 'raw': sha256(raw_path), 'filters': filters,
+                           'tables': [sha256(promoter_path), sha256(model_path)],
+                           'counts': [len(raw_hits), len(promoter_export), len(model_inputs)]})
     print(
         f"FIMO scan: {len(raw_hits)} raw hits -> {len(promoter_export)} promoter "
         f"candidates -> {len(model_inputs)} model inputs"

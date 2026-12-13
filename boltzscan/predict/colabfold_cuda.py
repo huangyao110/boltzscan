@@ -1,7 +1,8 @@
 """Batch TF–dsDNA predictions with colabfold-cuda's native executables."""
 
 import csv
-import fcntl
+from concurrent.futures import ThreadPoolExecutor
+import time
 import hashlib
 import json
 import os
@@ -18,7 +19,10 @@ from Bio.PDB.PDBExceptions import PDBConstructionException
 import numpy as np
 import yaml
 
-from boltzscan.predict.scoring_files import scoring_paths, write_scoring_files
+from boltzscan.artifacts import sha256
+from boltzscan.predict.checkpoint import checkpoint, job_output, publish_arm
+from boltzscan.predict.provenance import cuda_weights, record_downloaded_weights
+from boltzscan.predict.scoring_files import complete, write_scoring_files
 
 
 # Match each BoltzScan reference runner's sample count, trunk passes and schedule.
@@ -63,12 +67,14 @@ def _prepare_batch(input_dir, stage, model):
         if spec.keys() - {"version", "sequences"}:
             raise ValueError(f"{model} accepts sequence-only YAML inputs: {path}")
         strands = []
+        original_ids = []
         for entry in spec["sequences"]:
             kind, payload = next(iter(entry.items()))
             allowed = {"id", "sequence", "msa"} if kind == "protein" else {"id", "sequence"}
             if payload.keys() - allowed:
                 raise ValueError(f"Unsupported {model} {kind} fields in {path}")
             if kind == "protein":
+                original_ids.insert(0, payload["id"] if isinstance(payload["id"], str) else payload["id"][0])
                 protein = payload["sequence"]
                 msa = payload.get("msa")
                 if msa is not None and not isinstance(msa, str):
@@ -76,24 +82,26 @@ def _prepare_batch(input_dir, stage, model):
             else:
                 copies = 1 if isinstance(payload["id"], str) else len(payload["id"])
                 strands.extend([payload["sequence"]] * copies)
+                original_ids.extend([payload["id"]] if isinstance(payload["id"], str) else payload["id"])
 
         chains = [protein, *strands]
         stem = f"native/job-{index}"
         structure, _, _ = _native_files(Path(stem), model)
         line = f"{structure} --sequence={':'.join(chains)} --kinds=protein,dna,dna"
         msa_hash = None
+        depth = 1
         if msa and msa != "empty":
             source_msa = Path(msa).resolve()
             if source_msa not in alignments:
                 data = _alignment_bytes(source_msa)
                 relative = f"inputs/msa-{len(alignments)}.a3m"
                 (stage / relative).write_bytes(data)
-                alignments[source_msa] = relative, hashlib.sha256(data).hexdigest()
-            relative, msa_hash = alignments[source_msa]
+                alignments[source_msa] = relative, hashlib.sha256(data).hexdigest(), data.count(b">")
+            relative, msa_hash, depth = alignments[source_msa]
             line += f" --a3m={relative}"
         lines.append(line)
-        jobs[name] = {"native_stem": stem, "lengths": list(map(len, chains)),
-                      "yaml_sha256": hashlib.sha256(source).hexdigest(), "msa_sha256": msa_hash}
+        jobs[name] = {"native_stem": stem, "lengths": list(map(len, chains)), "chain_ids": original_ids,
+                      "msa_depth": depth, "yaml_sha256": hashlib.sha256(source).hexdigest(), "msa_sha256": msa_hash}
     return jobs, lines
 
 
@@ -160,11 +168,29 @@ def _convert_prediction(name, structure, full_path, summary_path, lengths, desti
 
 
 def _publish_job(stage, name, job, model):
-    with tempfile.TemporaryDirectory(dir=stage) as work:
-        complete = Path(work) / "prediction"
+    with job_output(stage, name) as destination:
         files = _native_files(stage / job["native_stem"], model)
-        _convert_prediction(name, *files, job["lengths"], complete)
-        complete.rename(stage / "predictions" / name)
+        _convert_prediction(name, *files, job["lengths"], destination)
+
+
+def _window_end(names, jobs, start, limit):
+    # Bound temporary feature storage in addition to the number of prefetched jobs.
+    # One window has the budget of 32 alignments of 256 tokens x 8192 rows.
+    cells = 0
+    for index in range(start, min(len(names), start + limit)):
+        job = jobs[names[index]]
+        cells += sum(job["lengths"]) * max(1, job["msa_depth"])
+        if index > start and cells > _BATCH_SIZE * 256 * 8192:
+            return index
+    return min(len(names), start + limit)
+
+
+def _convert_batch(stage, jobs, names, model):
+    for name in names:
+        try:
+            _publish_job(stage, name, jobs[name], model)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, PDBConstructionException) as exc:
+            raise ValueError(f"Could not prepare {model} scores for {name}: {exc}") from exc
 
 
 def _run_batches(command, stage, jobs, lines, model):
@@ -174,7 +200,7 @@ def _run_batches(command, stage, jobs, lines, model):
     pending_lines = []
     for (name, job), line in zip(jobs.items(), lines, strict=True):
         if (predictions / name).is_dir():
-            if not all(p.is_file() for p in scoring_paths(predictions / name, name)):
+            if not complete(predictions / name, name):
                 raise ValueError(f"Incomplete checkpoint for {name} at {stage}")
             continue
         if all(p.is_file() for p in _native_files(stage / job["native_stem"], model)):
@@ -186,9 +212,17 @@ def _run_batches(command, stage, jobs, lines, model):
                 pass  # A partial native file will be replaced by the new batch below.
         names.append(name)
         pending_lines.append(line)
+    # At most one previous batch is being converted while the next one folds.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return _predict_windows(command, stage, jobs, names, pending_lines, model, pool)
+
+
+def _predict_windows(command, stage, jobs, names, pending_lines, model, pool):
     start = 0
+    limit = _BATCH_SIZE
+    conversion = None
     while start < len(names):
-        stop = min(start + _BATCH_SIZE, len(names))
+        stop = _window_end(names, jobs, start, limit)
         batch = f"inputs/batch-{Path(jobs[names[start]]['native_stem']).name}.txt"
         (stage / batch).write_text("\n".join(pending_lines[start:stop]) + "\n")
         # An interrupted writer can leave partial native files. A fresh attempt
@@ -198,35 +232,55 @@ def _run_batches(command, stage, jobs, lines, model):
                 path.unlink(missing_ok=True)
         args = [*command, f"--batch={batch}"]
         print(f"[predict:colabfold_cuda] jobs {start + 1}–{stop}: {shlex.join(args)}", file=sys.stderr)
+        started = time.monotonic()
         memory_failure = False
+        model_too_large = False
         with subprocess.Popen(args, cwd=stage, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace") as process:
             for line in process.stdout:
                 print(line, end="", file=sys.stderr, flush=True)
-                if ("do not fit this card" in line or "out of memory" in line.lower()
-                        or "cannot put a model.bin" in line):
+                message = line.lower()
+                if "cannot put a model.bin" in message:
+                    model_too_large = True
+                if model_too_large or "do not fit this card" in message or "out of memory" in message:
                     memory_failure = True
             status = process.wait()
+        elapsed = time.monotonic() - started
+        if conversion is not None:
+            conversion.result()
         batch_start = start
         for name in names[batch_start:stop]:
-            job = jobs[name]
-            stem = stage / job["native_stem"]
-            if status and not stem.with_name(stem.name + "_summary_confidences.json").is_file():
+            if status and not all(p.is_file() for p in _native_files(stage / jobs[name]["native_stem"], model)):
                 break
-            try:
-                _publish_job(stage, name, job, model)
-            except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, PDBConstructionException) as exc:
-                raise ValueError(f"Could not prepare {model} scores for {name}: {exc}") from exc
             start += 1
+        completed = start - batch_start
+        requested = stop - batch_start
+        # Retry a smaller window even if the prefetch failed on its first job.
+        # Never retry a single failed job or an oversized checkpoint in a loop.
+        retry = bool(status and memory_failure and not model_too_large
+                     and requested > 1 and completed < requested)
+        event = {"started": started, "seconds": elapsed, "requested": requested,
+                 "completed": completed, "status": status, "retry": retry,
+                 "memory_limit": memory_failure, "batch": batch}
+        with (stage / "batches.jsonl").open("a") as log:
+            log.write(json.dumps(event) + "\n")
+        print(f"[cuda-batch] requested={requested} completed={completed} "
+              f"seconds={elapsed:.3f} memory_limit={int(memory_failure)}", file=sys.stderr)
+        conversion = pool.submit(_convert_batch, stage, jobs, names[batch_start:start], model)
         if status:
-            if not memory_failure or start == batch_start or start == stop:
+            if not retry:
                 if start < stop:
                     print(f"{model} stopped at {names[start]}. Rerun to resume from {stage}.", file=sys.stderr)
                     if memory_failure and model == "opendde_v2_cuda" and "--exact" not in command:
                         print("For short inputs on a shared GPU, try BOLTZSCAN_CF_OPENDDE_PRECISION=exact "
                               "with a new output directory.", file=sys.stderr)
+                conversion.result()
                 return status
-            print(f"Restarting {model} at {names[start]} after its GPU memory limit", file=sys.stderr)
+            limit = completed or requested // 2
+            print(f"Restarting {model} at {names[start]} after its GPU memory limit "
+                  f"(next window <= {limit})", file=sys.stderr)
+    if conversion is not None:
+        conversion.result()
     return 0
 
 
@@ -260,36 +314,28 @@ def run_colabfold_cuda(input_dir, output, *, model, seed):
 
     input_dir, output = Path(input_dir).resolve(), Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    checkpoint = output.with_name(f".{output.name}.pending")
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temporary:
         prepared = Path(temporary)
+        started = time.monotonic()
         jobs, lines = _prepare_batch(input_dir, prepared, model)
+        print(f"[cuda-inputs] jobs={len(jobs)} seconds={time.monotonic() - started:.3f}", file=sys.stderr)
+        weights = Path(next(flag.split("=", 1)[1] for flag in flags if flag.startswith("--weights-dir=")))
         metadata = {"engine": "colabfold_cuda", "model": model, "input_dir": str(input_dir),
                     "output_dir": str(output / "predictions"), "msa_source": "input_yaml",
                     "parameters": {"executable": str(executable), "flags": flags, "seed": seed,
-                                   "binary_sha256": hashlib.sha256(executable.read_bytes()).hexdigest()},
+                                   "weights": cuda_weights(model, weights),
+                                   "binary_sha256": sha256(executable)},
                     "jobs": jobs}
-        lock = output.with_name(f".{output.name}.lock")
-        with lock.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            existing = output if output.exists() else checkpoint
-            manifest = existing / "inference_parameters.json"
-            if existing.exists():
-                if not manifest.is_file() or json.loads(manifest.read_bytes()) != metadata:
-                    raise FileExistsError(f"Different {model} results exist at {existing}; use a new run directory")
-                if existing == output:
-                    if not all(p.is_file() for name, job in jobs.items() for p in (
-                        *scoring_paths(output / "predictions" / name, name),
-                        *_native_files(output / job["native_stem"], model),
-                    )):
-                        raise FileExistsError(f"Incomplete {model} results at {output}")
-                    print(f"Reusing {len(jobs)} completed {model} prediction(s)")
-                    return 0
-            else:
-                (prepared / manifest.name).write_text(json.dumps(metadata, indent=2) + "\n")
-                prepared.rename(checkpoint)
-            status = _run_batches([str(executable), *flags], checkpoint, jobs, lines, model)
-            if status:
-                return status
-            checkpoint.rename(output)
-    return 0
+        with checkpoint(output, prepared, metadata, jobs) as pending:
+            if pending is None:
+                for job in jobs.values():
+                    if not all(p.is_file() for p in _native_files(output / job["native_stem"], model)):
+                        raise FileExistsError(f"Incomplete {model} native output at {output}")
+                return 0
+            try:
+                status = _run_batches([str(executable), *flags], pending, jobs, lines, model)
+            finally:
+                record_downloaded_weights(pending, cuda_dir=weights)
+            if not status:
+                publish_arm(pending, output, jobs)
+            return status

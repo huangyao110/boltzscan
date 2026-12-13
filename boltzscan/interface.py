@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pandas as pd
+
+from boltzscan.artifacts import read_table
 from Bio.PDB import MMCIFParser, NeighborSearch, is_aa
 from Bio.SeqUtils import seq1
 
@@ -162,18 +164,20 @@ def run_interface_stage(run_dir, flank=None, cutoff=5.0, model=None, seed=None, 
         raise FileNotFoundError(
             f'Interface localizer inputs not found: {input_dir}. Run prepare with --crop first.'
         )
-    table = pd.read_csv(run_dir / 'scan' / 'filtered_model_scan_level_res.csv')
+    table = read_table(run_dir / 'scan' / 'filtered_model_scan_level_res.csv')
     selected = select_interface_models(table)
     native = native_prediction_dir(input_dir, run_dir, model)
     published = run_dir / prediction_root_name(model) / 'interface'
     existing = published if published.is_dir() else native
     if native.is_dir() and existing.resolve() == native.resolve():
         checked_parameters(native, model)
-    complete = existing.is_dir() and all(
+    # Current runners validate input hashes, weights and seed before reusing a
+    # result. Older imported structures may only provide the localizer CIF.
+    legacy = not (native.parent / 'inference_parameters.json').exists()
+    if legacy and existing.is_dir() and all(
         _prediction_cif(existing, model_id) is not None
         for model_id in selected['model_id']
-    )
-    if complete:
+    ):
         print(f'Reusing {len(selected)} completed interface localizer prediction(s)')
     else:
         result = run_prediction(
@@ -189,6 +193,7 @@ def run_interface_stage(run_dir, flank=None, cutoff=5.0, model=None, seed=None, 
         flank=flank,
         cutoff=cutoff,
         model=model,
+        speed_kernel=speed_kernel,
     )
 
 
@@ -206,7 +211,7 @@ def find_interface_crop(run_dir, flank=None, cutoff=5.0, model=None, speed_kerne
     table_path = run_dir / 'scan' / 'filtered_model_scan_level_res.csv'
     if not table_path.is_file():
         raise FileNotFoundError(f'Model-level FIMO table not found: {table_path}')
-    model_inputs = pd.read_csv(table_path)
+    model_inputs = read_table(table_path)
     selected = select_interface_models(model_inputs)
     arm, prediction_dir = _prediction_directory(run_dir, model)
 

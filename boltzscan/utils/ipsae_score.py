@@ -1,17 +1,22 @@
 from dataclasses import dataclass
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import math
+from functools import lru_cache
 from pathlib import Path
 import subprocess
 import sys
 
 import pandas as pd
+
+from boltzscan.artifacts import atomic_path, fingerprint, read_manifest, read_table, sha256, write_manifest
+from boltzscan.utils import ipsae
 from tqdm import tqdm
 
 
 def calc_ipsae(cif_file, pae_file, ipsae_script=None):
     if ipsae_script is None:
-        ipsae_script = Path(__file__).resolve().parent / 'ipsae.py'
+        return ipsae.calculate(pae_file, cif_file)
     cmd = [sys.executable, str(ipsae_script), str(pae_file), str(cif_file), '10', '10']
     try:
         subprocess.run(cmd, check=True)
@@ -61,13 +66,28 @@ def score_ipsae_table(res_dir, score_file=None, output=None, id_col=None, force=
     if not prediction_names:
         raise ValueError(f"No prediction structures found in {predictions_dir}")
     if score_file is None:
-        score_df = pd.DataFrame({'model_id': sorted(prediction_names)})
+        metadata = read_manifest(predictions_dir.resolve().parent / "inference_parameters.json")
+        jobs = metadata.get("input_sha256") or metadata.get("jobs")
+        names = jobs if isinstance(jobs, dict) and jobs else prediction_names
+        score_df = pd.DataFrame({'model_id': sorted(names)})
         id_col = 'model_id'
     else:
         score_df = _read_score_table(score_file)
         id_col = _select_id_col(score_df, prediction_names, id_col)
 
     ids = score_df[id_col].astype(str)
+    expected = set(ids)
+    valid = {name for name, row in scores.items() if row.get("ipsae") is not None
+             and math.isfinite(row["ipsae"])}
+    missing = expected - valid
+    extra = (prediction_names | valid) - expected
+    if missing or extra or ids.duplicated().any() or score_df[id_col].isna().any():
+        details = "; ".join(warnings[:3])
+        raise ValueError(
+            f"Incomplete ipSAE scores: {len(expected & valid)}/{len(expected)} scored, "
+            f"missing or invalid={sorted(missing)[:5]}, unexpected={sorted(extra)[:5]}, "
+            f"duplicate IDs={ids.duplicated().sum()}. {details}"
+        )
     score_df['ipsae'] = ids.map(lambda name: scores.get(name, {}).get('ipsae'))
     score_df['ipsae_asym_min'] = ids.map(lambda name: scores.get(name, {}).get('ipsae_asym_min'))
     score_df['boltz_iptm'] = ids.map(lambda name: scores.get(name, {}).get('boltz_iptm'))
@@ -105,12 +125,14 @@ def score_ipsae_table(res_dir, score_file=None, output=None, id_col=None, force=
         output = predictions_dir / 'ipsae_scored.csv'
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    score_df.to_csv(output, index=False)
+    with atomic_path(output) as staged:
+        compression = {"method": "gzip", "mtime": 0} if staged.suffix == ".gz" else "infer"
+        score_df.to_csv(staged, index=False, compression=compression)
 
     return IpsaeScoreSummary(
         output=output,
         predictions_dir=predictions_dir,
-        total_predictions=len(prediction_names),
+        total_predictions=len(expected),
         scored_predictions=len(scores),
         matched_rows=matched_predictions,
         warnings=warnings,
@@ -188,6 +210,20 @@ def _resolve_predictions_dir(res_dir):
     )
 
 
+def _map_jobs(fn, jobs, processes, label, **kwargs):
+    # Bound outstanding futures as well as worker count for large screens.
+    workers = min(processes, len(jobs))
+    if workers <= 1:
+        yield from (fn(job, **kwargs) for job in tqdm(jobs, desc=label))
+        return
+    with ProcessPoolExecutor(max_workers=workers) as pool, tqdm(total=len(jobs), desc=label) as bar:
+        for start in range(0, len(jobs), workers * 8):
+            pending = [pool.submit(fn, job, **kwargs) for job in jobs[start:start + workers * 8]]
+            for future in as_completed(pending):
+                yield future.result()
+                bar.update()
+
+
 def _collect_ipsae_scores(predictions_dir, force=False, processes=1):
     prediction_dirs = sorted(p for p in predictions_dir.iterdir() if p.is_dir())
     flat_cifs = sorted(p for p in predictions_dir.glob('*.cif') if p.is_file())
@@ -204,25 +240,10 @@ def _collect_ipsae_scores(predictions_dir, force=False, processes=1):
         score_one = _score_prediction_dir
         prediction_names = {path.name for path in prediction_dirs}
 
-    if processes == 1:
-        results = (score_one(job, force) for job in jobs)
-        iterator = tqdm(results, total=len(jobs), desc='calc_ipsae')
-        for pred_name, metrics, pred_warnings in iterator:
-            warnings.extend(pred_warnings)
-            if metrics is not None:
-                scores[pred_name] = metrics
-    else:
-        with ThreadPoolExecutor(max_workers=processes) as executor:
-            futures = {
-                executor.submit(score_one, job, force): job
-                for job in jobs
-            }
-            iterator = tqdm(as_completed(futures), total=len(futures), desc='calc_ipsae')
-            for future in iterator:
-                pred_name, metrics, pred_warnings = future.result()
-                warnings.extend(pred_warnings)
-                if metrics is not None:
-                    scores[pred_name] = metrics
+    for pred_name, metrics, pred_warnings in _map_jobs(score_one, jobs, processes, "calc_ipsae", force=force):
+        warnings.extend(pred_warnings)
+        if metrics is not None:
+            scores[pred_name] = metrics
 
     return scores, warnings, prediction_names
 
@@ -233,32 +254,10 @@ def _collect_validation_rows(predictions_dir, tolerance, force=False, processes=
     rows = []
     warnings = []
 
-    if processes == 1:
-        results = (
-            _validate_prediction_dir(pred_dir, tolerance=tolerance, force=force)
-            for pred_dir in prediction_dirs
-        )
-        iterator = tqdm(results, total=len(prediction_dirs), desc='valid')
-        for row, pred_warnings in iterator:
-            rows.append(row)
-            warnings.extend(pred_warnings)
-    else:
-        with ThreadPoolExecutor(max_workers=processes) as executor:
-            futures = {
-                executor.submit(
-                    _validate_prediction_dir,
-                    pred_dir,
-                    tolerance=tolerance,
-                    force=force,
-                ): pred_dir
-                for pred_dir in prediction_dirs
-            }
-            iterator = tqdm(as_completed(futures), total=len(futures), desc='valid')
-            for future in iterator:
-                row, pred_warnings = future.result()
-                rows.append(row)
-                warnings.extend(pred_warnings)
-
+    for row, pred_warnings in _map_jobs(_validate_prediction_dir, prediction_dirs,
+                                        processes, "valid", tolerance=tolerance, force=force):
+        rows.append(row)
+        warnings.extend(pred_warnings)
     rows.sort(key=lambda row: row['name'])
     return rows, warnings
 
@@ -385,25 +384,31 @@ def _ensure_ipsae_file(pred_dir, force=False):
     )
 
 
+@lru_cache(maxsize=1)
+def _scorer_version():
+    return sha256(ipsae.__file__)
+
+
 def _ensure_ipsae_files(name, cif_file, pae_file, force, warnings):
     if cif_file is None or pae_file is None:
         return None, warnings
 
-    ipsae_file = _expected_ipsae_file(cif_file)
-    if force or not ipsae_file.exists():
-        try:
+    target = _expected_ipsae_file(cif_file)
+    cache = target.with_name(f".{target.name}.json")
+    try:
+        files = [cif_file, pae_file, *ipsae.companion_files(pae_file)]
+        key = fingerprint([_scorer_version(), 10, 10, [
+            (p.name, sha256(p) if p.is_file() else None) for p in files if p is not None
+        ]])
+        saved = read_manifest(cache) if not force else {}
+        if (saved.get("inputs") != key or not target.is_file()
+                or saved.get("summary") != sha256(target)):
             calc_ipsae(cif_file=cif_file, pae_file=pae_file)
-        except Exception as exc:
-            warnings.append(f"{name}: IPSAE calculation failed: {exc}")
-            return None, warnings
-
-    if not ipsae_file.exists():
-        ipsae_file = _find_existing_ipsae_file(cif_file.parent)
-    if ipsae_file is None:
-        warnings.append(f"{name}: IPSAE output txt not found")
+            write_manifest(cache, {"inputs": key, "summary": sha256(target)})
+        return target, warnings
+    except Exception as exc:
+        warnings.append(f"{name}: IPSAE calculation failed: {exc}")
         return None, warnings
-
-    return ipsae_file, warnings
 
 
 def _read_boltz_iptm_metrics(json_file):
@@ -475,98 +480,34 @@ def _expected_ipsae_file(cif_file):
     return cif_file.with_name(f"{cif_file.stem}_10_10.txt")
 
 
-def _find_existing_ipsae_file(pred_dir):
-    txt_files = sorted(
-        p for p in pred_dir.glob('*.txt')
-        if 'byres' not in p.stem and p.stem.endswith('_10_10')
-    )
-    if txt_files:
-        return txt_files[0]
-    txt_files = sorted(p for p in pred_dir.glob('*.txt') if 'byres' not in p.stem)
-    return txt_files[0] if txt_files else None
-
-
 def _read_ipsae_metrics(ipsae_file):
-    required = {'Type', 'Chn1', 'Chn2', 'ipSAE', 'ipTM_af', 'pDockQ'}
-    # The trailing Model path is unquoted and can contain spaces.
-    df = read_ipsae(ipsae_file, usecols=lambda column: column in required)
-    missing = required.difference(df.columns)
-    if missing:
-        raise ValueError(f"missing columns: {', '.join(sorted(missing))}")
-
-    asym_rows = _tf_dna_asym_rows(df)
-    if asym_rows.empty:
-        raise ValueError("no asymmetric TF-DNA rows for A-B/B-A/A-C/C-A")
-
-    max_rows = _tf_dna_max_rows(df)
-    ipsae = _tf_dna_pairmax_min(df, 'ipSAE')
-    ipsae_iptm = _tf_dna_pairmax_min(df, 'ipTM_af')
-    ipsae_asym_min = pd.to_numeric(asym_rows['ipSAE'], errors='coerce').min()
-    ipsae_iptm_asym_min = pd.to_numeric(asym_rows['ipTM_af'], errors='coerce').min()
-    pdockq_rows = max_rows
-    pdockq = pd.to_numeric(pdockq_rows['pDockQ'], errors='coerce').max()
+    # Parse only the fields used for scoring. The trailing path may contain spaces.
+    pairs = {}
+    asym = {}
+    fields = ("Chn1", "Chn2", "Type", "ipSAE", "ipTM_af", "pDockQ")
+    with open(ipsae_file) as stream:
+        rows = (line.split() for line in stream if line.strip())
+        header = next(rows, [])
+        indexes = [header.index(key) for key in fields]
+        for row in rows:
+            left, right, kind, value, iptm, dockq = (row[i] for i in indexes)
+            if {left, right} not in ({"A", "B"}, {"A", "C"}):
+                continue
+            if kind == "asym":
+                asym[left, right] = float(value), float(iptm)
+            elif kind == "max" and left == "A":
+                pairs[right] = float(value), float(iptm), float(dockq)
+    if len(asym) != 4 or len(pairs) != 2:
+        raise ValueError("Incomplete A-B and A-C score rows")
+    if not all(math.isfinite(v) for row in (*pairs.values(), *asym.values()) for v in row):
+        raise ValueError("Non-finite TF-DNA scores")
     return {
-        'ipsae': None if pd.isna(ipsae) else float(ipsae),
-        'ipsae_asym_min': None if pd.isna(ipsae_asym_min) else float(ipsae_asym_min),
-        'ipsae_iptm': None if pd.isna(ipsae_iptm) else float(ipsae_iptm),
-        'ipsae_iptm_asym_min': (
-            None if pd.isna(ipsae_iptm_asym_min) else float(ipsae_iptm_asym_min)
-        ),
-        'pDockQ': None if pd.isna(pdockq) else float(pdockq),
+        "ipsae": min(row[0] for row in pairs.values()),
+        "ipsae_asym_min": min(row[0] for row in asym.values()),
+        "ipsae_iptm": min(row[1] for row in pairs.values()),
+        "ipsae_iptm_asym_min": min(row[1] for row in asym.values()),
+        "pDockQ": max(row[2] for row in pairs.values()),
     }
-
-
-def _tf_dna_asym_rows(df):
-    chain1 = df['Chn1'].astype(str)
-    chain2 = df['Chn2'].astype(str)
-    return df[
-        (df['Type'].astype(str) == 'asym')
-        & (
-            ((chain1 == 'A') & chain2.isin(['B', 'C']))
-            | ((chain2 == 'A') & chain1.isin(['B', 'C']))
-        )
-    ]
-
-
-def _tf_dna_max_rows(df):
-    chain1 = df['Chn1'].astype(str)
-    chain2 = df['Chn2'].astype(str)
-    return df[
-        (df['Type'].astype(str) == 'max')
-        & (chain1 == 'A')
-        & chain2.isin(['B', 'C'])
-    ]
-
-
-def _tf_dna_pairmax_min(df, value_col):
-    values = []
-    max_rows = _tf_dna_max_rows(df)
-    for dna_chain in ['B', 'C']:
-        subset = max_rows[
-            (max_rows['Chn1'].astype(str) == 'A')
-            & (max_rows['Chn2'].astype(str) == dna_chain)
-        ]
-        if subset.empty:
-            subset = _tf_dna_asym_rows(df)
-            subset = subset[
-                (
-                    (subset['Chn1'].astype(str) == 'A')
-                    & (subset['Chn2'].astype(str) == dna_chain)
-                )
-                | (
-                    (subset['Chn1'].astype(str) == dna_chain)
-                    & (subset['Chn2'].astype(str) == 'A')
-                )
-            ]
-        if subset.empty:
-            raise ValueError(f"missing TF-DNA rows for A-{dna_chain}")
-
-        value = pd.to_numeric(subset[value_col], errors='coerce').max()
-        if pd.isna(value):
-            raise ValueError(f"{value_col} is not numeric for A-{dna_chain}")
-        values.append(float(value))
-
-    return min(values)
 
 
 def _read_ipsae_iptm(ipsae_file):
@@ -578,7 +519,7 @@ def _read_score_table(score_file):
     if not score_file.exists():
         raise FileNotFoundError(f"Score file not found: {score_file}")
     sep = '\t' if score_file.name.endswith(('.tsv', '.tsv.gz')) else ','
-    return pd.read_csv(score_file, sep=sep)
+    return read_table(score_file, sep=sep)
 
 
 def _round_score_columns(score_df):

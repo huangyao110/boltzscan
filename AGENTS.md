@@ -21,7 +21,7 @@ Follow the existing Python style: 4-space indentation, `snake_case` functions an
 
 ## Testing Guidelines
 
-There is no repository-level test suite or lint config. Before submitting changes, run the specific CLI path you changed with small fixture inputs when possible, and at minimum run `python -m compileall boltzscan` to catch syntax/import issues. If adding tests, use `tests/` with `test_<module>.py` naming and document any new `pytest` command in this file or the PR.
+The pytest suite lives under `tests/`. Before submitting changes, run the specific CLI path you changed with small fixture inputs when possible, and at minimum run `python -m compileall boltzscan` to catch syntax/import issues. If adding tests, use `tests/` with `test_<module>.py` naming and document any new `pytest` command in this file or the PR.
 
 - `python -m pytest -q tests` runs the CLI, inference adapter, scoring, and PWM reference regressions.
 - `python -m pytest -q tests/test_refold.py`: verify per-TF top-k selection, CSV schema, incomplete-score handling, and command logging without loading model weights.
@@ -30,6 +30,7 @@ There is no repository-level test suite or lint config. Before submitting change
 - `python -m pytest -q tests/test_opendde.py`: verify OpenDDE batching, resume, output conversion and ipSAE scoring without model weights.
 - `python -m pytest -q tests/test_colabfold_cuda.py` checks Boltz-2, ESMFold2 and OpenDDE-v2 CUDA batch recovery, MSA handling, structure conversion and ipSAE scoring without model weights.
 - `python -m pytest -q tests/test_speed_kernel.py` checks the global acceleration switch, staged runs and selection of CUDA outputs.
+- `python -m pytest -q tests/test_benchmark.py tests/test_runtime_caches.py` checks paired scoring and optional runtime integrations. Set `BOLTZSCAN_BOLTZ_PYTHON` and `BOLTZSCAN_ESMFOLD_PYTHON` to the corresponding environment interpreters to enable both cache tests without loading weights.
 
 ## Commit & Pull Request Guidelines
 

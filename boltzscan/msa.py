@@ -24,6 +24,7 @@ from Bio import SeqIO
 import requests
 
 from boltzscan import __version__
+from boltzscan.artifacts import atomic_path, fingerprint, read_manifest, sha256, write_manifest
 
 
 PROTENIX_MSA_SERVER_URL = "https://protenix-server.com/api/msa"
@@ -414,7 +415,44 @@ def _fetch_query(query: _Query, server_url: str) -> tuple[Path, bool]:
     raise RuntimeError("MSA services failed: " + "; ".join(errors))
 
 
-def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL):
+def _cache_path(output):
+    return output.parent.parent / ".sources" / (output.parent.name + ".json")
+
+
+def _fetch_group(queries, server):
+    """Search once per distinct sequence, respecting user-supplied alignments."""
+    key = fingerprint([queries[0].sequence, _service_plan(server), 1])
+    results = []
+    pending = []
+    for query in queries:
+        sidecar = _cache_path(query.output)
+        cached = read_manifest(sidecar)
+        if query.output.is_file() and not sidecar.exists():
+            # A supplied alignment is authoritative for this individual ID.
+            results.append(_fetch_query(query, server))
+        elif (query.output.is_file() and cached.get("key") == key
+              and cached.get("sha256") == sha256(query.output)):
+            results.append(_fetch_query(query, server))
+        else:
+            pending.append(query)
+    if not pending:
+        return results
+    # Only share managed hits. Identical sequences may have different user MSAs.
+    source = next((path for path, _ in results if _cache_path(path).is_file()), None)
+    for query in pending:
+        with atomic_path(query.output) as staged:
+            if source is None:
+                _fetch_query(_Query(query.record_id, query.sequence, staged), server)
+            else:
+                shutil.copyfile(source, staged)
+        write_manifest(_cache_path(query.output),
+                       {"key": key, "sha256": sha256(query.output)})
+        results.append((query.output, source is not None))
+        source = query.output
+    return results
+
+
+def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL, *, record_ids=None):
     """Generate one ``<record_id>/0.a3m`` per FASTA record."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -426,17 +464,25 @@ def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER
         raise ValueError(f"Invalid MSA server URL: {server_url}")
 
     queries = _read_queries(fasta_files, output_dir)
+    if record_ids is not None:
+        queries = [q for q in queries if q.record_id in record_ids]
+        missing = set(record_ids) - {q.record_id for q in queries}
+        if missing or not queries:
+            raise ValueError(f"No matching FASTA records for selected TFs: {sorted(missing)[:5]}")
+    groups = {}
+    for query in queries:
+        groups.setdefault(query.sequence, []).append(query)
     results = []
     errors = []
-    with ThreadPoolExecutor(max_workers=min(jobs, len(queries))) as executor:
+    with ThreadPoolExecutor(max_workers=min(jobs, len(groups))) as executor:
         futures = {
-            executor.submit(_fetch_query, query, server_url): query
-            for query in queries
+            executor.submit(_fetch_group, group, server_url): group[0]
+            for group in groups.values()
         }
         for future in as_completed(futures):
             query = futures[future]
             try:
-                results.append(future.result())
+                results.extend(future.result())
             except Exception as exc:
                 errors.append(f"{query.record_id}: {exc}")
     if errors:
@@ -455,5 +501,5 @@ def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER
     )
 
 
-def run_msa(fasta_file, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL):
-    return run_msa_files([fasta_file], output_dir, jobs=jobs, server_url=server_url)
+def run_msa(fasta_file, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL, *, record_ids=None):
+    return run_msa_files([fasta_file], output_dir, jobs=jobs, server_url=server_url, record_ids=record_ids)

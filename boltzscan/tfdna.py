@@ -13,14 +13,16 @@ levels reproducible across species and experiments.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 from pathlib import Path
 import tempfile
+import shutil
 from types import SimpleNamespace
 
-import pandas as pd
+from boltzscan.artifacts import (
+    atomic_path, files_digest, fingerprint, read_manifest, read_table, sha256, write_manifest,
+)
 
-from boltzscan.predict.runners import prediction_root_name
+from boltzscan.predict.runners import PREDICTION_MODELS, native_prediction_prefix, prediction_root_name
 from boltzscan.predict.selection import read_run_config, select_model
 from boltzscan.toolchain import pwm_reference_dir
 
@@ -49,15 +51,7 @@ def _selected_stages(stage):
 
 def _write_run_config(out_dir, *, model, crop, seed):
     path = Path(out_dir) / _RUN_CONFIG
-    with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
-        staged = Path(temporary) / path.name
-        staged.write_text(json.dumps({
-            'schema_version': 1,
-            'model': model,
-            'crop': crop,
-            'seed': seed,
-        }, indent=2) + '\n')
-        staged.replace(path)
+    write_manifest(path, {'schema_version': 1, 'model': model, 'crop': crop, 'seed': seed})
     return path
 
 
@@ -95,6 +89,66 @@ def _refuse_existing(path, label, reuse):
         )
 
 
+def _archive(run, paths):
+    """Move superseded generated outputs aside, never delete user files."""
+    existing = [p for p in paths if p.exists() or p.is_symlink()]
+    if existing:
+        history = run / '.history'
+        history.mkdir(exist_ok=True)
+        destination = Path(tempfile.mkdtemp(dir=history, prefix='previous-'))
+        print(f'Inputs changed. Preserving previous outputs in {destination}')
+        for path in existing:
+            path.rename(destination / path.name)
+
+
+def _pwm_key(refs, tf_fasta, pfam, exclusions, clustered):
+    from boltzscan.pwmmap.pfam import resolve_runtime_pfam
+
+    reference = ['ref_dbd.fasta', 'ref_index.tsv', 'build_manifest.json',
+                 'release_manifest.json', 'motif_clusters.tsv']
+    return fingerprint({
+        'version': 1, 'tf': sha256(tf_fasta), 'clustered': clustered,
+        'excluded': sorted(exclusions), 'pfam': sha256(resolve_runtime_pfam(refs, explicit=pfam)),
+        'refs': {name: sha256(refs / name) for name in reference if (refs / name).is_file()},
+        'motifs': files_digest(refs / 'motif_store', '**/*'),
+    })
+
+
+def _pwm_outputs(pwm):
+    return fingerprint([sha256(pwm / 'tf2pwms.json'), files_digest(pwm / 'meme', '*.meme'),
+                        sha256(pwm / 'pwm_mapping.json')])
+
+
+def _refresh_inputs(run, scan, table, crop, requires_msa):
+    """Retire stale inputs and predictions only when a model dependency changes."""
+    manifest = run / '.preparation.json'
+    previous = read_manifest(manifest)
+    columns = ['model_id', 'tf_name', 'tf_seq', 'canonical_dsdna']
+    if crop is not None and 'n_promoter_candidates' in table:
+        columns.append('n_promoter_candidates')
+    msa = files_digest(run / 'msa', '*/0.a3m') if requires_msa else None
+    key = fingerprint([crop, table[columns].sort_values('model_id').to_dict('records'), msa])
+    mapping = sha256(scan.promoter_level)
+    arm = 'interface' if crop is not None else 'full'
+    verified = (previous.get('model_inputs') == key and previous.get('yaml') is not None
+                and previous['yaml'] == files_digest(run / 'inputs' / arm, '*.yaml'))
+    if previous.get('model_inputs') != key and ((run / 'inputs').exists() or previous):
+        paths = {run / 'inputs'}
+        for model in PREDICTION_MODELS:
+            paths.add(run / prediction_root_name(model))
+            for arm in ('full', 'interface', f'crop{crop}'):
+                name = native_prediction_prefix(model) + arm
+                paths.update((run / name, run / f'.{name}.pending'))
+        _archive(run, paths)
+    elif not verified and previous.get('yaml'):
+        # Restore the generated inputs from the verified table on --resume.
+        _archive(run, [run / 'inputs' / arm])
+    if previous.get('mapping') != mapping or previous.get('model_inputs') != key:
+        _archive(run, [run / 'results', run / 'reports', run / 'scores'])
+    return manifest, {'model_inputs': key, 'mapping': mapping, 'msa': msa,
+                      'yaml': previous['yaml'] if verified else None}
+
+
 def _resolve_pwm_inputs(
     *,
     tf_fasta,
@@ -113,6 +167,16 @@ def _resolve_pwm_inputs(
     pwm_dir = out_dir / 'pwm'
     _refuse_existing(pwm_dir, 'PWM mapping directory', reuse)
     refs_for_mapping = pwm_reference_dir(refs)
+    mapping_json = pwm_dir / 'tf2pwms.json'
+    cache = pwm_dir / '.sources.json'
+    key = _pwm_key(refs_for_mapping, tf_fasta, pfam, exclude_species, collapse_clusters)
+    if reuse:
+        previous = read_manifest(cache)
+        if (previous.get('inputs') == key and mapping_json.is_file()
+                and (pwm_dir / 'pwm_mapping.json').is_file()
+                and previous.get('outputs') == _pwm_outputs(pwm_dir)):
+            return pwm_dir / 'meme', mapping_json, pwm_dir / 'pfam.domtbl'
+        _archive(out_dir, [pwm_dir, out_dir / 'refs_loso'])
     if exclude_species:
         from boltzscan.pwmmap.leaveout import create_reference_subset
 
@@ -136,10 +200,6 @@ def _resolve_pwm_inputs(
             )
         refs_for_mapping = subset_dir
 
-    mapping_json = pwm_dir / 'tf2pwms.json'
-    if mapping_json.exists() and reuse:
-        return pwm_dir / 'meme', mapping_json, pwm_dir / 'pfam.domtbl'
-
     # Cluster representatives are optional; when requested after a LOSO
     # subset, cluster only the filtered store so target-species motifs cannot
     # influence representative choice.
@@ -156,6 +216,7 @@ def _resolve_pwm_inputs(
         cpu=cpu,
         collapse_clusters=collapse_clusters,
     )
+    write_manifest(cache, {'inputs': key, 'outputs': _pwm_outputs(pwm_dir)})
     print(
         f"PWM transfer: {summary.n_mapped}/{summary.n_species_tfs} TFs mapped; "
         f"{summary.n_motifs} scan-ready motif(s)"
@@ -248,6 +309,7 @@ def _run_prepare_stage(
 
     from boltzscan.predict.runners import model_requires_msa
 
+    model_inputs = read_table(scan_summary.model_level)
     msa_dir = out_dir / 'msa'
     requires_msa = model_requires_msa(model)
     if requires_msa:
@@ -267,12 +329,14 @@ def _run_prepare_stage(
                 tf_fasta,
                 msa_dir,
                 server_url=DEFAULT_MSA_SERVER_URL,
+                record_ids=set(model_inputs['tf_name']),
             )
             print(
                 f"MSA: requested={msa_summary.requested}, "
                 f"generated={msa_summary.completed}, reused={msa_summary.skipped}"
             )
 
+    manifest, prepared = _refresh_inputs(out_dir, scan_summary, model_inputs, crop, requires_msa)
     input_arm = 'interface' if crop is not None else 'full'
     full_input_dir = out_dir / 'inputs' / input_arm
     with CommandLog(
@@ -284,8 +348,9 @@ def _run_prepare_stage(
             msa='required' if requires_msa else 'empty',
         ),
     ):
-        model_inputs = pd.read_csv(scan_summary.model_level)
-        if crop is not None:
+        if prepared['yaml']:
+            print(f"Reusing verified model inputs in {full_input_dir}")
+        elif crop is not None:
             from boltzscan.interface import write_interface_localizer_inputs
 
             write_interface_localizer_inputs(
@@ -293,9 +358,8 @@ def _run_prepare_stage(
                 full_input_dir,
                 msa_dir=msa_dir if requires_msa else None,
             )
-            crop_summary = None
         elif requires_msa:
-            full_input_dir, crop_summary = write_fimo_model_yamls(
+            write_fimo_model_yamls(
                 scan_summary.model_level,
                 msa_dir,
                 None,
@@ -304,7 +368,6 @@ def _run_prepare_stage(
             )
         else:
             write_full_model_inputs(model_inputs, full_input_dir)
-            crop_summary = None
         message = (
             f"Model inputs: {scan_summary.n_promoter_candidates} promoter candidates -> "
             f"{scan_summary.n_model_inputs} reusable TF+dsDNA predictions"
@@ -312,6 +375,9 @@ def _run_prepare_stage(
         if crop is not None:
             message += f"; {len(list(full_input_dir.glob('*.yaml')))} full interface localizer(s)"
         print(message)
+        prepared['yaml'] = prepared['yaml'] or files_digest(full_input_dir, '*.yaml')
+        prepared['model_table'] = sha256(scan_summary.model_level)
+        write_manifest(manifest, prepared)
 
 
 def _predict_arm(*, input_dir, run_dir, model, seed):
@@ -347,6 +413,7 @@ def _run_predict_stage(*, out_dir, crop, model, seed):
             interface = run_interface_stage(
                 out_dir,
                 flank=crop,
+                speed_kernel=True if model.endswith("_cuda") else None,
                 cutoff=5.0,
                 model=model,
                 seed=seed,
@@ -391,6 +458,7 @@ def _run_predict_stage(*, out_dir, crop, model, seed):
             out_dir,
             model=model,
             mode=wash_mode,
+            speed_kernel=True if model.endswith("_cuda") else None,
             arms=arms,
         )
         print(f"Prediction wash ({wash_mode}) -> {washed.method_root}")
@@ -403,11 +471,16 @@ def score_tf_dna_run(*, out_dir, model=None, processes=1, speed_kernel=False, re
     out_dir = Path(out_dir)
     if not out_dir.is_dir():
         raise FileNotFoundError(f'Run directory not found: {out_dir}')
-    model = select_model(model, speed_kernel, run_dir=out_dir)
+    if (out_dir / '.preparing').exists():
+        raise ValueError('Preparation incomplete. Rerun prepare with --resume.')
+    if not (require_mapping and model):
+        model = select_model(model, speed_kernel, run_dir=out_dir)
     directories = discover_native_predictions(out_dir, model)
     published = out_dir / prediction_root_name(model)
     if published.is_dir():
-        directories.update({p.name: p for p in published.iterdir() if p.is_dir()})
+        for path in published.iterdir():
+            if path.is_dir():
+                directories.setdefault(path.name, path)
     # The interface localizer serves cropping only. Standalone YAML input folders
     # may have any other name, including names outside the production full/crop layout.
     directories.pop('interface', None)
@@ -431,8 +504,6 @@ def score_tf_dna_run(*, out_dir, model=None, processes=1, speed_kernel=False, re
 
 
 def _run_score_stage_impl(*, out_dir, processes, model, directories, require_mapping):
-    from boltzscan.utils.ipsae_score import print_ipsae_warnings, score_ipsae_table
-
     out_dir = Path(out_dir)
     scan_dir = out_dir / 'scan'
     model_inputs_path = scan_dir / 'filtered_model_scan_level_res.csv'
@@ -442,9 +513,76 @@ def _run_score_stage_impl(*, out_dir, processes, model, directories, require_map
             if not path.is_file():
                 raise FileNotFoundError(f"Missing run mapping: {path}. Restore the scan tables or "
                                         "use `boltzscan ipsae --run RUN` for standalone scoring.")
-    results_dir = out_dir / 'results'
-    results_dir.mkdir(parents=True, exist_ok=True)
-    mapping = pd.read_csv(mapping_path) if mapping_path.is_file() else None
+    from boltzscan.predict.runners import inference_parameters
+
+    # Prepare every table before publishing any of them. Keep previous model
+    # versions accessible when the backwards-compatible results view changes.
+    root = out_dir / 'scores' / model
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        staged = Path(work) / 'tables'
+        staged.mkdir()
+        _score_tables(staged, directories, model_inputs_path, mapping_path, processes)
+        identity = {
+            'model': model,
+            'mapping': sha256(mapping_path) if mapping_path.exists() else None,
+            'inference': {arm: fingerprint(inference_parameters(d.resolve())[1])
+                          for arm, d in directories.items()},
+            'outputs': {path.name: sha256(path) for path in staged.iterdir()},
+        }
+        revision = fingerprint(identity)[:20]
+        snapshot = root / revision
+        crop_arms = [
+            arm for arm in directories
+            if arm.startswith('crop') and arm[4:].isdigit()
+        ]
+        if mapping_path.is_file() and model_inputs_path.is_file() and 'full' in directories and len(crop_arms) == 1:
+            from boltzscan.ranking import write_three_arm_score_tables
+
+            ranking = write_three_arm_score_tables(
+                out_dir,
+                crop=int(crop_arms[0][4:]),
+                model=model,
+                results_dir=staged,
+                published_dir=snapshot,
+            )
+            print(
+                f"Three-arm rankings: {ranking.n_candidates} promoter candidates, "
+                f"{ranking.n_model_inputs} model inputs -> {snapshot / ranking.comparison.name}"
+            )
+        names = {p.name for p in staged.iterdir()}
+        if not snapshot.exists():
+            staged.rename(snapshot)
+        else:
+            # A matching revision can still contain a damaged or missing file.
+            for path in staged.iterdir():
+                target = snapshot / path.name
+                if not target.is_file() or sha256(target) != sha256(path):
+                    path.replace(target)
+        write_manifest(root / 'current.json', {**identity, 'revision': revision})
+        view = out_dir / 'results'
+        index = root.parent / 'latest.json'
+        previous = read_manifest(index).get('files', {})
+        for name, digest in previous.items():
+            if Path(name).name != name or name in names:
+                continue
+            path = view / name
+            if path.is_file() and sha256(path) == digest:
+                # Only remove an obsolete copy. The versioned original remains.
+                path.unlink()
+        files = {}
+        for name in sorted(names):
+            with atomic_path(view / name) as published:
+                shutil.copyfile(snapshot / name, published)
+                files[name] = identity['outputs'].get(name) or sha256(published)
+        write_manifest(index, {'model': model, 'revision': revision, 'files': files})
+        print(f"Published {model} scores in {snapshot}")
+
+
+def _score_tables(results_dir, directories, model_inputs_path, mapping_path, processes):
+    from boltzscan.utils.ipsae_score import print_ipsae_warnings, score_ipsae_table
+
+    mapping = read_table(mapping_path) if mapping_path.is_file() else None
     for arm, prediction_dir in directories.items():
         model_score_path = results_dir / f'{arm}_model_input_ipsae.csv.gz'
         summary = score_ipsae_table(
@@ -456,10 +594,12 @@ def _run_score_stage_impl(*, out_dir, processes, model, directories, require_map
         )
         print_ipsae_warnings(summary.warnings)
         print(f"ipSAE: {summary.scored_predictions}/{summary.total_predictions} "
-              f"model inputs scored -> {model_score_path}")
+              f"model inputs scored -> {model_score_path.name}")
         if mapping is None:
             continue
-        model_scores = pd.read_csv(model_score_path)
+        model_scores = read_table(model_score_path)
+        if set(mapping['model_id']) != set(model_scores['model_id']):
+            raise ValueError("Promoter and model tables have different model IDs")
         score_columns = [
             'model_id', 'ipsae', 'ipsae_asym_min', 'boltz_iptm', 'ipsae_iptm',
             'iptm_diff', 'boltz_iptm_global', 'boltz_iptm_asym_min',
@@ -481,25 +621,8 @@ def _run_score_stage_impl(*, out_dir, processes, model, directories, require_map
             kind='mergesort',
         )
         promoter_score_path = results_dir / f'{arm}_promoter_level_ipsae.csv.gz'
-        promoter_scores.to_csv(promoter_score_path, index=False, compression='gzip')
-        print(f"{len(promoter_scores)} promoter candidates written -> {promoter_score_path}")
-
-    crop_arms = [
-        arm for arm in directories
-        if arm.startswith('crop') and arm[4:].isdigit()
-    ]
-    if mapping is not None and model_inputs_path.is_file() and 'full' in directories and len(crop_arms) == 1:
-        from boltzscan.ranking import write_three_arm_score_tables
-
-        ranking = write_three_arm_score_tables(
-            out_dir,
-            crop=int(crop_arms[0][4:]),
-            model=model,
-        )
-        print(
-            f"Three-arm rankings: {ranking.n_candidates} promoter candidates, "
-            f"{ranking.n_model_inputs} model inputs -> {ranking.comparison}"
-        )
+        promoter_scores.to_csv(promoter_score_path, index=False, compression={"method": "gzip", "mtime": 0})
+        print(f"{len(promoter_scores)} promoter candidates written -> {promoter_score_path.name}")
 
 
 def _run_score_stage(*, out_dir, crop, processes, model='esmfold2'):
@@ -578,7 +701,13 @@ def run_tf_dna_workflow(
         print(f"Prediction backend ready: {model} ({check_backend(model)})")
     exclude_species = _normalise_excluded_species(exclude_species)
 
+    pending = out_dir / '.preparing'
     if 'prepare' in stages:
+        _refuse_existing(out_dir / 'pwm', 'PWM mapping directory', reuse)
+        _refuse_existing(out_dir / 'scan', 'FIMO scan directory', reuse)
+        for name in ('inputs', 'scores', 'results', 'reports'):
+            _refuse_existing(out_dir / name, name, reuse)
+        pending.touch()
         _run_prepare_stage(
             tf_fasta=tf_fasta,
             promoters=promoters,
@@ -594,11 +723,21 @@ def run_tf_dna_workflow(
             model=model,
             reuse=reuse,
         )
-    if 'prepare' in stages or ('predict' in stages and backend_changed):
-        config_path = _write_run_config(
-            out_dir, model=model, crop=crop, seed=seed
-        )
-        print(f"Run configuration: {config_path}")
+        pending.unlink(missing_ok=True)
+        if not backend_changed or 'predict' not in stages:
+            config_path = _write_run_config(out_dir, model=model, crop=crop, seed=seed)
+            print(f"Run configuration: {config_path}")
+    elif pending.exists():
+        raise ValueError("Preparation incomplete. Rerun prepare with --resume.")
+    else:
+        prepared = read_manifest(out_dir / '.preparation.json')
+        if prepared:
+            arm = 'interface' if crop is not None else 'full'
+            if (prepared['yaml'] != files_digest(out_dir / 'inputs' / arm, '*.yaml')
+                    or (prepared.get('msa') and prepared['msa'] != files_digest(out_dir / 'msa', '*/0.a3m'))
+                    or prepared['model_table'] != sha256(out_dir / 'scan/filtered_model_scan_level_res.csv')
+                    or prepared['mapping'] != sha256(out_dir / 'scan/filtered_promoter_scan_level_res.csv')):
+                raise ValueError('Prepared inputs changed. Rerun prepare with --resume.')
     if 'predict' in stages:
         _run_predict_stage(
             out_dir=out_dir,
@@ -606,6 +745,11 @@ def run_tf_dna_workflow(
             model=model,
             seed=seed,
         )
+    if 'predict' in stages and backend_changed:
+        config_path = _write_run_config(
+            out_dir, model=model, crop=crop, seed=seed
+        )
+        print(f"Run configuration: {config_path}")
     if 'score' in stages:
         from boltzscan.predict.runners import available_cpu_count
 

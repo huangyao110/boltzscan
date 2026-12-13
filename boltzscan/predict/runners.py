@@ -20,6 +20,10 @@ from pathlib import Path
 
 import yaml
 
+from boltzscan.artifacts import fingerprint, read_manifest, sha256, write_manifest
+from boltzscan.predict.scoring_files import complete
+from boltzscan.predict.provenance import boltz_weights, record_downloaded_weights, weight_version
+
 _PKG = Path(__file__).resolve().parents[1]          # boltzscan/
 _BOLTZ_SRC = _PKG / "boltz" / "src"
 _ESM_SRC = _PKG / "esm"
@@ -168,7 +172,7 @@ def _msa_query_sequence(path):
     return "".join(c for c in rows[0] if c != "-" and not c.islower()).upper()
 
 
-def preflight_prediction_inputs(input_dir, model):
+def preflight_prediction_inputs(input_dir, model, *, jobs=None):
     """Validate TF-DNA YAMLs and report their MSA mode before inference."""
     requires_msa = model_requires_msa(model)
     input_engine = engine_for_model(model.removesuffix("_cuda"))
@@ -179,9 +183,11 @@ def preflight_prediction_inputs(input_dir, model):
 
     proteins = proteins_with_msa = 0
     msa_queries = {}
+    hashes = {}
     for yaml_path in yamls:
         try:
-            spec = yaml.safe_load(yaml_path.read_text())
+            source = yaml_path.read_text()
+            spec = yaml.safe_load(source)
         except (OSError, UnicodeError, yaml.YAMLError) as exc:
             raise ValueError(f"Cannot read prediction YAML {yaml_path}: {exc}") from None
         if not isinstance(spec, dict) or spec.get("version", 1) != 1:
@@ -191,6 +197,8 @@ def preflight_prediction_inputs(input_dir, model):
             raise ValueError(f"Missing non-empty sequences list in {yaml_path}")
 
         seen_ids = set()
+        chain_order = []
+        alignment = None
         entity_counts = {"protein": 0, "dna": 0}
         dna_sequences = []
         for entry in entries:
@@ -207,6 +215,7 @@ def preflight_prediction_inputs(input_dir, model):
             if len(set(ids)) != len(ids) or seen_ids.intersection(ids):
                 raise ValueError(f"Duplicate chain id in {yaml_path}: {ids}")
             seen_ids.update(ids)
+            chain_order.extend((entity, name) for name in ids)
 
             sequence = payload.get("sequence")
             if not isinstance(sequence, str) or not sequence:
@@ -241,6 +250,10 @@ def preflight_prediction_inputs(input_dir, model):
                 raise ValueError(f"OpenDDE MSA must be .a3m: {msa_path}")
             if msa_path not in msa_queries:
                 msa_queries[msa_path] = _msa_query_sequence(msa_path)
+            if jobs is not None:
+                if msa_path not in hashes:
+                    hashes[msa_path] = sha256(msa_path)
+                alignment = hashes[msa_path]
             query = msa_queries[msa_path]
             if query != sequence:
                 raise ValueError(
@@ -253,6 +266,11 @@ def preflight_prediction_inputs(input_dir, model):
             raise ValueError(
                 f"Prediction YAML must contain 1 protein and 2 DNA chains: {yaml_path}"
             )
+        if engine_for_model(model) in {"boltz", "esmfold"} and chain_order != [
+                ("protein", "A"), ("dna", "B"), ("dna", "C")]:
+            raise ValueError(f"{model} scoring requires protein A followed by DNA B and C: {yaml_path}")
+        if jobs is not None:
+            jobs[yaml_path.stem] = fingerprint([source, alignment])
         reverse_complement = dna_sequences[0].translate(str.maketrans("ACGTN", "TGCAN"))[::-1]
         if dna_sequences[1] != reverse_complement:
             raise ValueError(f"DNA chains are not reverse complements in {yaml_path}")
@@ -271,7 +289,7 @@ def preflight_prediction_inputs(input_dir, model):
 
 
 def _write_inference_parameters(metadata_dir, *, engine, model, input_dir,
-                                output_dir, parameters):
+                                output_dir, parameters, jobs):
     metadata_dir = Path(metadata_dir)
     metadata_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -282,9 +300,24 @@ def _write_inference_parameters(metadata_dir, *, engine, model, input_dir,
         "msa_source": "input_yaml",
         "parameters": parameters,
     }
-    (metadata_dir / "inference_parameters.json").write_text(
-        json.dumps(payload, indent=2) + "\n"
-    )
+    manifest = metadata_dir / "inference_parameters.json"
+    if jobs is not None:
+        payload["input_sha256"] = jobs
+        previous = read_manifest(manifest)
+        if (metadata_dir / "processed").exists() or (output_dir.exists() and any(output_dir.iterdir())):
+            if (previous.get("model") != model or previous.get("input_sha256") != jobs
+                    or _model_parameters(previous.get("parameters", {})) != _model_parameters(parameters)):
+                raise FileExistsError(f"Prediction inputs, weights or settings differ at {metadata_dir}. "
+                                      "Use a new run directory.")
+            if all(complete(output_dir / name, name) for name in jobs):
+                print(f"Reusing {len(jobs)} completed {model} prediction(s)")
+                return True
+    write_manifest(manifest, payload)
+    return False
+
+
+def _model_parameters(parameters):
+    return {k: v for k, v in parameters.items() if k not in {"num_workers", "preprocessing_threads"}}
 
 
 def _runtime_environment(python_exe, source_dir, source_package, model):
@@ -317,7 +350,7 @@ def _python_module_available(python_exe, module, env):
     return probe == 0
 
 
-def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None):
+def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None, *, jobs=None):
     if model not in _BOLTZ_MODELS:
         raise ValueError(f"Unsupported Boltz model: {model}")
 
@@ -349,14 +382,15 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
         )
     native_result_dir = native_prediction_dir(input_dir, out_dir, model).parent
     checked_parameters(native_result_dir / "predictions", model)
-    _write_inference_parameters(
-        native_result_dir,
+    if _write_inference_parameters(
+        native_result_dir, jobs=jobs,
         engine="boltz",
         model=model,
         input_dir=input_dir,
         output_dir=native_result_dir / "predictions",
         parameters={
             "configuration_source": configuration_source,
+            "weights": boltz_weights(model),
             "sampling_steps": command_sampling_steps,
             "sampling_steps_source": configuration_source,
             "seed": seed,
@@ -372,7 +406,8 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
             "kernel_source": kernel_source,
             "override": False,
         },
-    )
+    ):
+        return 0
     input_dir = Path(input_dir)
     with tempfile.TemporaryDirectory(prefix="boltzscan-inputs-") as tmp:
         boltz_input = input_dir
@@ -402,7 +437,7 @@ def run_boltz(input_dir, out_dir, model="boltz1_ode", seed=None, python_exe=None
         return subprocess.run(cmd, env=env).returncode
 
 
-def run_esmfold(input_dir, out_dir, seed=None, python_exe=None, log_output=False):
+def run_esmfold(input_dir, out_dir, seed=None, python_exe=None, log_output=False, *, jobs=None):
     py = _runtime_python(
         python_exe, "BOLTZSCAN_ESMFOLD_PYTHON", "esmfold2"
     )
@@ -415,8 +450,8 @@ def run_esmfold(input_dir, out_dir, seed=None, python_exe=None, log_output=False
         if local_ccd.is_file():
             ccd_path = str(local_ccd)
             env["ESMCFOLD_CCD_PATH"] = ccd_path
-    _write_inference_parameters(
-        out_dir,
+    if _write_inference_parameters(
+        out_dir, jobs=jobs,
         engine="esmfold",
         model="esmfold2",
         input_dir=input_dir,
@@ -431,9 +466,11 @@ def run_esmfold(input_dir, out_dir, seed=None, python_exe=None, log_output=False
             ),
             "esmfold2_weights": esmfold2_weights,
             "esmc_weights": esmc_weights,
+            "weight_versions": [weight_version(esmfold2_weights), weight_version(esmc_weights)],
             "ccd_path": ccd_path or "biohub/ESMFold2:ccd.pkl",
         },
-    )
+    ):
+        return 0
     cmd = [py, str(_ESMFOLD_WORKER), "--input-dir", str(input_dir),
            "--out-dir", str(out_dir),
            "--weights", esmfold2_weights,
@@ -458,8 +495,9 @@ def run_esmfold(input_dir, out_dir, seed=None, python_exe=None, log_output=False
 def run_prediction(input_dir, out_dir, model="esmfold2", seed=None,
                    log_output=False):
     """Run one input directory through the selected public model."""
-    preflight_prediction_inputs(input_dir, model)
     engine = engine_for_model(model)
+    jobs = {} if engine in {"esmfold", "boltz"} else None
+    preflight_prediction_inputs(input_dir, model, jobs=jobs)
     if engine == "colabfold_cuda":
         from boltzscan.predict.colabfold_cuda import run_colabfold_cuda
 
@@ -467,11 +505,19 @@ def run_prediction(input_dir, out_dir, model="esmfold2", seed=None,
         return run_colabfold_cuda(input_dir, native_root, model=model, seed=seed)
     if engine == "esmfold":
         native_root = native_prediction_dir(input_dir, out_dir, model).parent
-        return run_esmfold(input_dir=input_dir, out_dir=native_root, seed=seed,
-                           log_output=log_output)
-    if engine == "opendde":
+        status = run_esmfold(input_dir=input_dir, out_dir=native_root, seed=seed,
+                             log_output=log_output, jobs=jobs)
+    elif engine == "opendde":
         from boltzscan.predict.opendde import run_opendde
 
         native_root = native_prediction_dir(input_dir, out_dir, model).parent
         return run_opendde(input_dir, native_root, model=model, seed=seed)
-    return run_boltz(input_dir=input_dir, out_dir=out_dir, model=model, seed=seed)
+    else:
+        status = run_boltz(input_dir=input_dir, out_dir=out_dir, model=model, seed=seed, jobs=jobs)
+    directory = native_prediction_dir(input_dir, out_dir, model)
+    record_downloaded_weights(directory.parent)
+    if not status:
+        missing = [name for name in jobs if not complete(directory / name, name)]
+        if missing:
+            raise RuntimeError(f"{model} missing {len(missing)}/{len(jobs)} predictions: {missing[:5]}")
+    return status

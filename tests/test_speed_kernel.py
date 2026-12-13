@@ -114,3 +114,18 @@ def test_saved_model_selects_the_same_backend_across_commands(tmp_path, monkeypa
     assert published.method_root.name == "opendde_v2_cuda_prediction"
     cli.main(["ipsae", "-r", str(tmp_path)])
     assert models == ["opendde_v2_cuda", "opendde_v2_cuda"]
+
+
+def test_backend_commit_only_on_success_and_explicit_native(tmp_path, monkeypatch):
+    config = tmp_path / "run_config.json"
+    config.write_text(json.dumps({"model": "boltz2"}))
+    monkeypatch.setattr(readiness, "check_backend", lambda model: model)
+    with pytest.raises(SystemExit, match="No prepared YAML"):
+        cli.main(["run", "-r", str(tmp_path), "--stage", "predict", "-sk"])
+    assert json.loads(config.read_text())["model"] == "boltz2"
+    config.write_text(json.dumps({"model": "boltz2_cuda"}))
+    observed = []
+    monkeypatch.setattr(tfdna, "_run_predict_stage", lambda **kw: observed.append(kw["model"]))
+    cli.main(["run", "-r", str(tmp_path), "--stage", "predict", "--no-speed-kernel"])
+    assert observed == ["boltz2"]
+    assert json.loads(config.read_text())["model"] == "boltz2"

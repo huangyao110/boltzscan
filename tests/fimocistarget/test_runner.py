@@ -210,3 +210,43 @@ def test_real_fimo_roundtrip(tmp_path):
     assert hits.start.min() >= 1
     assert hits.stop.max() <= 8
     assert (output / RAW_FIMO_FILENAME).is_file()
+
+
+@pytest.mark.parametrize("gene", ["001", "NA"])
+def test_ids_survive_tsv_csv_and_mapping(tmp_path, monkeypatch, gene):
+    promoters, tf, pwm, mapping = _inputs(tmp_path)
+    promoters.write_text(f">{gene}\nGGATGCAA\n")
+    tsv = tmp_path / "fimo.tsv"
+    tsv.write_text("sequence_name\tstart\tstop\tstrand\tscore\tp-value\tq-value\tmotif_id\n"
+                   f"{gene}\t3\t6\t+\t20\t1e-7\t1e-6\trep_1\n")
+    hits = runner._FimoScanner._read_fimo_tsv(tsv)
+    assert hits.sequence_name.tolist() == [gene]
+
+    def scan(self):
+        hits.to_csv(self.output_dir / RAW_FIMO_FILENAME, index=False)
+        return hits
+
+    monkeypatch.setattr(_FakeScanner, "run", scan)
+    monkeypatch.setattr(runner, "_FimoScanner", _FakeScanner)
+    result = run_fimo_scan(promoters, pwm / "meme", mapping, tf, tmp_path / "scan")
+    assert pd.read_csv(result.promoter_level, dtype=str, keep_default_na=False).sequence_name.tolist() == [gene]
+
+
+def test_fimo_resume_binds_inputs_and_threshold(tmp_path, monkeypatch):
+    promoters, tf, pwm, mapping = _inputs(tmp_path)
+    calls = []
+
+    class Scanner(_FakeScanner):
+        def run(self):
+            calls.append(1)
+            return super().run()
+
+    monkeypatch.setattr(runner, "_FimoScanner", Scanner)
+    args = (promoters, pwm / "meme", mapping, tf, tmp_path / "scan")
+    run_fimo_scan(*args, reuse=True)
+    run_fimo_scan(*args, reuse=True, dna_flank=0)
+    assert len(calls) == 1
+    promoters.write_text(">gene1\nCCATGCGG\n")
+    run_fimo_scan(*args, reuse=True)
+    run_fimo_scan(*args, reuse=True, pvalue_thresh=1e-3)
+    assert len(calls) == 3

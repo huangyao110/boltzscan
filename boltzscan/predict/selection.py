@@ -80,9 +80,13 @@ def select_model(model=None, speed_kernel=False, *, run_dir=None, config=None, s
     saved = config.get("model")
     if model is not None and model not in PREDICTION_MODELS:
         raise ValueError(f"Unknown prediction model: {model}")
+    # None explicitly disables a saved acceleration preference. False inherits it.
+    if speed_kernel is None:
+        model = (model or saved or "").removesuffix("_cuda") or None
     if saved and model:
         if model.removesuffix("_cuda") == saved.removesuffix("_cuda"):
-            speed_kernel = speed_kernel or saved in CUDA_MODELS
+            if speed_kernel is not None:
+                speed_kernel = speed_kernel or saved in CUDA_MODELS
         elif strict:
             raise ValueError(f"--model={model} conflicts with run_config.json: {saved}")
     selected = model or saved
@@ -91,6 +95,8 @@ def select_model(model=None, speed_kernel=False, *, run_dir=None, config=None, s
         if speed_kernel and candidates:
             accelerated = candidates.intersection(CUDA_MODELS)
             candidates = accelerated or candidates
+        elif speed_kernel is None:
+            candidates.difference_update(CUDA_MODELS)
         if len(candidates) > 1:
             raise ValueError(f"Multiple prediction models in {run_dir}: "
                              f"{', '.join(sorted(candidates))}. Pass --model to select one.")

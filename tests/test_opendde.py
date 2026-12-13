@@ -126,3 +126,46 @@ def test_zero_exit_with_missing_open_dde_result_does_not_publish(tmp_path, monke
     with pytest.raises(RuntimeError, match='did not produce one prediction for missing'):
         run_prediction(full, tmp_path, 'opendde_v2')
     assert not native_prediction_dir(full, tmp_path, 'opendde_v2').parent.exists()
+
+
+def test_score_cache_and_path_independence(tmp_path):
+    root = tmp_path / "pae_test/predictions"
+    _output({"name": "pae_case"}, tmp_path / "raw")
+    folder = root / "pae_case"
+    root.mkdir(parents=True)
+    opendde._write_scoring_files("pae_case", tmp_path / "raw/pae_case/seed_7/predictions", folder)
+    import pandas as pd
+
+    def score():
+        return pd.read_csv(score_ipsae_table(root).output).iloc[0]
+
+    first = score()
+    assert first.ipsae_iptm == pytest.approx(0.52)
+    assert first.ipsae > 0
+    np.savez_compressed(folder / "pae_pae_case_model_0.npz",
+                        pae=np.full((3, 3), 25.0))
+    assert score().ipsae == 0
+    assert score().ipsae == 0
+
+
+def test_native_interruption_recovers_each_completed_job(tmp_path, monkeypatch):
+    _configure_runtime(tmp_path, monkeypatch)
+    full = tmp_path / "inputs/full"
+    for name in ("first", "second"):
+        _write_input(full, name)
+    attempts = []
+
+    def launch(args, *, cwd, **kwargs):
+        jobs = json.loads((cwd / args[args.index("-i") + 1]).read_text())
+        attempts.append([job["name"] for job in jobs])
+        _output(jobs[0], cwd / args[args.index("-o") + 1])
+        if len(attempts) == 1:
+            raise KeyboardInterrupt()
+        return _FakeProcess()
+
+    monkeypatch.setattr(opendde.subprocess, "Popen", launch)
+    with pytest.raises(KeyboardInterrupt):
+        run_prediction(full, tmp_path, "opendde_v2", seed=7)
+    assert not (tmp_path / "opendde_v2_results_full").exists()
+    assert run_prediction(full, tmp_path, "opendde_v2", seed=7) == 0
+    assert attempts == [["first", "second"], ["second"]]

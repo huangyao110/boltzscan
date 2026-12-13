@@ -6,13 +6,20 @@ import re
 from pathlib import Path
 
 import pandas as pd
+
+from boltzscan.artifacts import read_table
 import yaml
 from Bio.Seq import Seq
 from Bio import SeqIO
 
 
 def _read_fasta_to_str(path):
-    return {rec.id: str(rec.seq) for rec in SeqIO.parse(path, 'fasta')}
+    sequences = {}
+    for rec in SeqIO.parse(path, 'fasta'):
+        if rec.id in sequences:
+            raise ValueError(f'Duplicate FASTA identifier {rec.id!r} in {path}')
+        sequences[rec.id] = str(rec.seq)
+    return sequences
 
 
 def _build_msa_dct(msa_dir, a3m_name='0.a3m'):
@@ -129,7 +136,7 @@ def build_promoter_candidates_from_fimo(
     """
     from boltzscan.fimocistarget.cistarg_impl import filter_fimo_by_seq_and_overlap
 
-    hit = pd.read_csv(fimo_csv)
+    hit = read_table(fimo_csv)
     required = {'sequence_name', 'motif_id', 'start', 'stop', 'pvalue', 'score'}
     missing = sorted(required.difference(hit.columns))
     if missing:
@@ -447,7 +454,7 @@ def write_fimo_model_yamls(model_table, msa_dir, domtbl_path, output_dir, crop=N
     model_table = Path(model_table)
     if not model_table.is_file():
         raise FileNotFoundError(f'Model-level FIMO table not found: {model_table}')
-    model_inputs = pd.read_csv(model_table)
+    model_inputs = read_table(model_table)
     required = {'model_id', 'tf_name', 'tf_seq', 'canonical_dsdna'}
     missing = sorted(required.difference(model_inputs.columns))
     if missing:
