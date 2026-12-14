@@ -55,14 +55,22 @@ def _terminal_banner(stream=None):
     )
 
 
-def _build_parser():
+_MAIN_COMMANDS = {"doctor", "install-pwm-refs", "promoter", "build-tfdb", "run", "report", "benchmark"}
+_DEPRECATED = {
+    "hit2fasta": "scan/candidate_tfs.fasta",
+    "fimo2yaml": "the prediction YAMLs under inputs/",
+}
+
+
+def _build_parser(*, show_all=False):
     parser = argparse.ArgumentParser(
         prog='boltzscan',
         description=(
             f'{_terminal_banner()}\n\n'
-            'BoltzScan: TF-DsDNA candidate prioritization by PWM/FIMO and structural modeling.\n'
-            'Start a new experiment with `boltzscan run --help`; '
-            'lower-level commands remain available for inspection.'
+            'Rank candidate promoters or transcription factors.\n\n'
+            '  boltzscan run -t TF.fa -p promoters.fa -r targets\n'
+            '  boltzscan run -d DNA.fa -t TFs.fa -r RUN\n'
+            '  boltzscan report -r RUN -d GeneA'
         ),
         epilog=(
             f'Author : {__author__}\n'
@@ -73,12 +81,18 @@ def _build_parser():
     )
     parser.add_argument('-v', '--version', action='version',
         version=f'boltzscan {__version__} (by {__author__}, {__date__})')
-    sub_parsers = parser.add_subparsers(dest='command')
-    sub_parsers.required = True
+    parser.add_argument('--help-all', action='help', help='Show additional tools and advanced commands')
+    sub_parsers = parser.add_subparsers(dest='command', required=True, metavar='COMMAND',
+                                       title='Commands' if show_all else 'Main commands')
 
-    p = sub_parsers.add_parser(
+    def command(name, **kwargs):
+        if name in _DEPRECATED or (not show_all and name not in _MAIN_COMMANDS):
+            kwargs.pop('help', None)
+        return sub_parsers.add_parser(name, **kwargs)
+
+    p = command(
         'doctor',
-        help='Check BoltzScan dependencies and optionally install managed external tools',
+        help='Check and repair the runtime',
         description=(
             'Inspect Python packages, external bioinformatics programs, PWM references, '
             'Pfam data, and the selected prediction runtime. Pass --fix to install '
@@ -94,7 +108,7 @@ def _build_parser():
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument('-m', '--model', choices=PREDICTION_MODELS,
+    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, metavar='MODEL',
         help='Check the selected prediction runtime (default: esmfold2)')
     p.add_argument('--fix', action='store_true',
         help='Install/update the external toolchain (never uses sudo)')
@@ -105,58 +119,66 @@ def _build_parser():
     p.add_argument('--pfam', default=None,
         help='Override Pfam HMM; default: compact library from --refs or package')
 
-    # Primary TF-DNA workflow. Lower-level commands remain available for
-    # inspection, but a new experiment should start here.
-    p = sub_parsers.add_parser(
-        'run',
-        help='Run the auditable TF-DNA workflow: PWM transfer -> FIMO -> model inputs -> prediction -> ipSAE',
-        description=(
-            'Production entry point. Provide one named --run directory; BoltzScan '
-            'owns all output directory and file names below it. Initial prepare '
-            'also needs --tf and --promoters; predict/score resumes need only --run.'
-        ),
+    def reference_options(target):
+        group = target.add_argument_group('PWM mapping')
+        group.add_argument('--refs', help='PWM reference directory')
+        group.add_argument('--pfam', help='Custom plant TF Pfam HMM')
+        group.add_argument('--exclude-species', action='append', default=[],
+                           help='Exclude a reference species before mapping (repeatable)')
+        group.add_argument('--no-pwm-cluster', action='store_true',
+                           help='Keep all mapped PWMs instead of cluster representatives')
+
+    p = command('build-tfdb', help='Build a reusable TF database for one species',
+                description='Identify TFs in a proteome or index an existing TF FASTA.')
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument('-f', '--proteins', help='Protein FASTA for TF identification')
+    source.add_argument('-t', '--tf', help='FASTA of known TFs to keep, including unmapped TFs')
+    p.add_argument('-o', '--output', required=True, help='New TF database directory')
+    p.add_argument('-c', '--cpu', type=int, default=available_cpu_count(), help='CPU workers')
+    reference_options(p)
+
+    p = command(
+        'run', help='Rank promoters for a TF or TFs for a DNA sequence',
+        usage='boltzscan run (-t TF | --tfdb DB) (-d DNA | -p PROMOTERS) -r RUN [options]\n'
+              '       boltzscan run -r RUN (--resume | --stage {predict,score}) [options]',
+        description='Pair one FASTA of DNA sequences with a TF FASTA or a species database.',
         epilog=(
-            'Example:\n'
-            '  boltzscan run --run tomato_run --tf TF.fa '
-            '--promoters promoters.fa --model boltz2\n\n'
-            'All step logs are written directly under tomato_run/ and are '
-            'overwritten when the same step is run again.'
+            '  boltzscan run -t TF.fa -p promoters.fa -r RUN\n'
+            '  boltzscan run -d query.fa -t rose -r RUN\n'
+            '  boltzscan run -d bait.fa -t TF.fa --all-tfs -r RUN\n'
+            '  boltzscan run -r RUN --resume'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument('--tf', default=None,
-        help='TF protein FASTA (required only when prepare is selected)')
-    p.add_argument('--promoters', default=None,
-        help='Promoter FASTA; record IDs are target-gene IDs (required only for prepare)')
-    p.add_argument('-r', '--run', required=True,
-        help='The only output path: BoltzScan owns every directory and filename below it')
-    p.add_argument('--refs', default=str(pwm_reference_dir()),
-        help='PWM reference directory (default: per-user PWM store)')
-    p.add_argument('--pfam', default=None,
-        help='Override the compact plant-TF Pfam HMM supplied by --refs')
-    p.add_argument('--exclude-species', action='append', default=[],
-        help='Species to remove from the PWM reference store before transfer; repeat or comma-separate values')
-    p.add_argument('--no-pwm-cluster', action='store_true',
-        help='Explicitly use all mapped PWMs; default requires cluster representatives')
-    p.add_argument('--pvalue', type=float, default=1e-5,
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('-t', '--tf', help='TF protein FASTA or a TF database directory')
+    source.add_argument('--tfdb', help='Explicit TF database from build-tfdb')
+    query = p.add_mutually_exclusive_group()
+    query.add_argument('-d', '--dna', help='DNA FASTA to rank candidate TFs per record')
+    query.add_argument('-p', '--promoters', help='Promoter FASTA to rank targets for each TF')
+    p.add_argument('-r', '--run', required=True, help='Run directory')
+    p.add_argument('--all-tfs', action='store_true', help='Pair each complete DNA fragment with every TF')
+    reference_options(p)
+    filters = p.add_argument_group('Motif screening')
+    filters.add_argument('--pvalue', type=float, default=1e-5,
         help='FIMO threshold used for both scanning and candidate preparation (default: 1e-5)')
-    p.add_argument('--overlap-thresh', type=float, default=0.0,
+    filters.add_argument('--overlap-thresh', type=float, default=0.0,
         help='Promoter-local FIMO core-overlap redundancy threshold (default: 0.0)')
-    p.add_argument('--dna-flank', type=int, default=5,
+    filters.add_argument('--dna-flank', type=int, default=5,
         help='Bases on each side of the FIMO core in the modeled dsDNA (default: 5)')
     p.add_argument('--crop', type=int, default=None,
         help='Enable interface localization and crop with N AA flank (disabled by default)')
-    p.add_argument('-m', '--model', default=None, choices=PREDICTION_MODELS,
-        help='Structure model (default: esmfold2 for a new run; restored from RUN later)')
+    p.add_argument('-m', '--model', default=None, choices=PREDICTION_MODELS, metavar='MODEL',
+        help='Default esmfold2. Also available: boltz1, boltz2, their ODE variants, opendde_v1 and opendde_v2')
     p.add_argument('--seed', type=int, default=None,
         help='Optional random seed for any prediction model (default: model native behavior)')
     p.add_argument('--stage', default='all',
         choices=['all', 'prepare', 'predict', 'score'],
         help='Workflow stage to run (default: all)')
     p.add_argument('--resume', dest='reuse', action='store_true',
-        help='Resume prepare from compatible PWM and raw FIMO outputs already in RUN')
+        help='Reuse verified stages. With only -r RUN, continue after preparation')
 
-    p = sub_parsers.add_parser(
+    p = command(
         'refold-topk',
         help='Refold each TF\'s top-k ipSAE model inputs with ESMFold2',
         description=(
@@ -185,7 +207,7 @@ def _build_parser():
     p.add_argument('--msa-dir', default=None,
         help='Optional RUN/msa directory containing one <TF>/0.a3m per TF')
 
-    p = sub_parsers.add_parser(
+    p = command(
         'wash',
         help='Publish prediction outputs in the shared method-named layout',
     )
@@ -198,7 +220,7 @@ def _build_parser():
         help='Optional native arms to publish, e.g. full crop20 (default: auto-discover)')
 
     # msa
-    p = sub_parsers.add_parser(
+    p = command(
         'msa',
         help='Generate protein MSAs with the remote Protenix-compatible server',
         description=(
@@ -224,9 +246,9 @@ def _build_parser():
         help='MSA service URL (default: Protenix with ColabFold failover, or BOLTZSCAN_MSA_SERVER_URL)')
 
     # promoter
-    p = sub_parsers.add_parser(
+    p = command(
         'promoter',
-        help='Extract promoter regions from genome+GFF as BED, FASTA, or both')
+        help='Extract promoters from a genome and GFF')
     p.add_argument('-gff', '--gff', required=False,
         default='./odata/Rosa_chinensis/Rosa_chinensis.RchiOBHm-V2.60.gff3',
         help='Input GFF3 annotation file (can be .gz). Assumes ### gene separator or groups implicitly.')
@@ -242,7 +264,7 @@ def _build_parser():
     p.add_argument('-d', '--downstream', type=int, default=200, help='Bases DOWNSTREAM of CDS anchor, including anchor position (will be lowercase).')
 
     # fimo-scan
-    p = sub_parsers.add_parser(
+    p = command(
         'fimo-scan',
         help='Scan promoters and write raw, promoter-level, and model-level CSVs',
     )
@@ -267,7 +289,7 @@ def _build_parser():
         help='Reuse raw_fimo_scan_res.csv and rebuild the two filtered levels')
 
     # fimo2yaml
-    p = sub_parsers.add_parser(
+    p = command(
         'fimo2yaml',
         help='Convert model-level FIMO results into MSA-backed prediction YAMLs',
         description=(
@@ -289,7 +311,7 @@ def _build_parser():
     p.add_argument('-o', '--output', required=True,
         help='Input root containing full/')
 
-    p = sub_parsers.add_parser(
+    p = command(
         'find-interface',
         help='Find one reusable TF-DNA interface and write cropped prediction inputs',
         description=(
@@ -317,7 +339,7 @@ def _build_parser():
         help='Prediction seed (default: RUN configuration)')
 
     # hit2fasta
-    p = sub_parsers.add_parser(
+    p = command(
         'hit2fasta',
         help='Extract TF proteins whose motifs have retained promoter hits',
         description=(
@@ -349,7 +371,7 @@ def _build_parser():
         help='Motif ID column in hit statistics (default: motif_id)')
 
     # find-tf
-    p = sub_parsers.add_parser(
+    p = command(
         'find-tf',
         help='Identify plant TFs in a protein FASTA (hmmsearch vs Pfam-A + PlantTFDB-style rules)',
     )
@@ -367,7 +389,7 @@ def _build_parser():
         help='Re-run hmmsearch even if <output>/pfam.domtbl already exists')
 
     # build-pwm-refs
-    p = sub_parsers.add_parser('build-pwm-refs',
+    p = command('build-pwm-refs',
         help='Maintainer: download sources, build+cluster PWM refs, and package a release')
     p.add_argument('--refs', default=str(pwm_reference_dir(install=True)), help='Reference store dir (default: per-user PWM store)')
     p.add_argument('-m', '--pfam', default=None,
@@ -386,9 +408,9 @@ def _build_parser():
         help='Build and cluster the store without creating a release archive')
 
     # install-pwm-refs
-    p = sub_parsers.add_parser(
+    p = command(
         'install-pwm-refs',
-        help='User: download, SHA256-verify, and install a prebuilt PWM reference release',
+        help='Install the PWM reference library',
     )
     p.add_argument('--url', default=DEFAULT_REFERENCE_RELEASE_URL,
         help=(
@@ -406,7 +428,7 @@ def _build_parser():
         help='Move an existing store to _refs.backup_<timestamp> before installing')
 
     # map-pwm
-    p = sub_parsers.add_parser(
+    p = command(
         'map-pwm',
         help='Stage B: map a species TF FASTA to reference motifs via DBD %%ID (no network)',
         description=(
@@ -462,7 +484,7 @@ Main outputs:
         help='Explicitly map all unclustered PWMs; default uses representatives')
 
     # predict
-    p = sub_parsers.add_parser('predict',
+    p = command('predict',
         help='Predict protein-DNA complexes from a YAML input directory',
         description=(
             'Predict every *.yaml job in one prepared input directory. Choose the '
@@ -494,7 +516,7 @@ Main outputs:
         help='Optional random seed (default: model native behavior)')
 
     # ipsae
-    p = sub_parsers.add_parser(
+    p = command(
         'ipsae',
         help='Score a completed run and restore promoter-level results',
         description=(
@@ -518,12 +540,12 @@ Main outputs:
     p.add_argument('-m', '--model', choices=PREDICTION_MODELS, default=None,
         help='Prediction model (default: saved model or the sole detected backend)')
 
-    p = sub_parsers.add_parser('benchmark', help='Compare two prediction runs or score tables')
+    p = command('benchmark', help='Compare two prediction runs or score tables')
     p.add_argument('-i', '--input-dir', help='Prepared YAML directory for two timed runs')
     p.add_argument('-o', '--output', required=True, help='Benchmark output directory')
-    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, default='esmfold2',
+    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, metavar='MODEL', default='esmfold2',
                    help='Reference model for timed runs')
-    p.add_argument('--compare-model', choices=PREDICTION_MODELS,
+    p.add_argument('--compare-model', choices=PREDICTION_MODELS, metavar='MODEL',
                    help='Second model, defaults to the reference. -sk accelerates the second run.')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--top-k', type=int, default=20)
@@ -531,16 +553,22 @@ Main outputs:
     p.add_argument('--reference', help='Existing reference model-score CSV or CSV.gz')
     p.add_argument('--candidate', help='Existing candidate model-score CSV or CSV.gz')
 
-    p = sub_parsers.add_parser('report', help='Create a standalone HTML report for one TF')
+    p = command('report', help='View a DNA or TF ranking from existing scores',
+                description='Show all DNA records or select one record by its FASTA ID.',
+                epilog='  boltzscan report -r RUN\n  boltzscan report -r RUN -d GeneA\n'
+                       '  boltzscan report -r RUN -t TF1',
+                formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('-r', '--run', required=True, help='Completed BoltzScan run directory')
-    p.add_argument('--tf', required=True, help='TF identifier as it appears in tf_name')
-    p.add_argument('-o', '--output', default=None, help='HTML output path (default: RUN/reports/TF.html)')
-    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, help='Scored model for this report')
+    subject = p.add_mutually_exclusive_group()
+    subject.add_argument('-t', '--tf', metavar='TF_ID', help='Show sites for one TF')
+    subject.add_argument('-d', '--dna', '--dna-id', metavar='DNA_ID', help='Rank TFs for one DNA record')
+    p.add_argument('-o', '--output', default=None, help='HTML output path (default under RUN/reports/)')
+    p.add_argument('-m', '--model', choices=PREDICTION_MODELS, metavar='MODEL', help='Scored model for this report')
     p.add_argument('--arm', default='auto', help='Structural arm: auto, full, crop20, etc. (default: auto)')
     p.add_argument('--promoters', default=None, help='Promoter FASTA with BoltzScan genomic metadata headers')
 
     # txt2meme
-    p = sub_parsers.add_parser(
+    p = command(
         'txt2meme',
         help='Convert PWM txt files to MEME motif files',
     )
@@ -558,7 +586,7 @@ Main outputs:
         help='Overwrite existing .meme files')
 
     # valid
-    p = sub_parsers.add_parser(
+    p = command(
         'valid',
         help='Validate IPSAE ipTM_af values against Boltz pair_chains_iptm values',
     )
@@ -627,6 +655,18 @@ def _cmd_doctor(args):
         raise SystemExit(1)
 
 
+def _cmd_build_tfdb(args):
+    from boltzscan.tfdb import build_tfdb
+
+    try:
+        build_tfdb(
+            args.output, proteins=args.proteins, tf=args.tf, refs=args.refs, pfam=args.pfam,
+            cpu=args.cpu, exclude_species=args.exclude_species, clustered=not args.no_pwm_cluster,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SystemExit(f"boltzscan build-tfdb: {exc}") from None
+
+
 def _cmd_run(args):
     from boltzscan.tfdna import run_tf_dna_workflow
 
@@ -634,6 +674,9 @@ def _cmd_run(args):
         summary = run_tf_dna_workflow(
             tf_fasta=args.tf,
             promoters=args.promoters,
+            dna=args.dna,
+            tfdb=args.tfdb,
+            all_tfs=args.all_tfs,
             out_dir=args.run,
             refs=args.refs,
             pfam=args.pfam,
@@ -652,6 +695,12 @@ def _cmd_run(args):
     except (OSError, ImportError, RuntimeError, ValueError) as exc:
         raise SystemExit(f"boltzscan run: {exc}") from None
     print(f"Run directory: {summary.out_dir}")
+    if args.stage == 'prepare':
+        print(f"Continue with boltzscan run -r {shlex.quote(args.run)} --resume")
+    elif args.stage in {'score', 'all'}:
+        table = summary.results_dir / 'dna_tf_ranking.csv.gz'
+        if table.is_file():
+            print(f"TF ranking: {table}")
 
 
 def _cmd_wash(args):
@@ -989,11 +1038,13 @@ def _cmd_benchmark(args):
 
 
 def _cmd_report(args):
-    from boltzscan.report import write_tf_report
+    from boltzscan.report import write_dna_report, write_tf_report
+
     try:
-        output = write_tf_report(
-            args.run, args.tf, args.output, arm=args.arm, promoters=args.promoters,
-            model=args.model, speed_kernel=args.speed_kernel
+        writer = write_tf_report if args.tf is not None else write_dna_report
+        output = writer(
+            args.run, args.tf if args.tf is not None else args.dna, args.output,
+            arm=args.arm, promoters=args.promoters, model=args.model, speed_kernel=args.speed_kernel,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         raise SystemExit(f'boltzscan report: {exc}') from None
@@ -1062,6 +1113,7 @@ def _cmd_valid(args):
 _DISPATCH = {
     'doctor': _cmd_doctor,
     'run': _cmd_run,
+    'build-tfdb': _cmd_build_tfdb,
     'wash': _cmd_wash,
     'msa': _cmd_msa,
     'promoter': _cmd_promoter,
@@ -1113,6 +1165,9 @@ def _command_log_path(args):
         return managed_tool_root(args.tool_dir) / 'doctor.log'
     if command == 'run':
         return Path(args.run) / 'run.log'
+    if command == 'build-tfdb':
+        output = Path(args.output)
+        return output.parent / f'{output.name}.build-tfdb.log'
     if command == 'build-pwm-refs':
         return Path(args.refs) / f'{command}.log'
     if command == 'install-pwm-refs':
@@ -1162,20 +1217,24 @@ def _command_log_path(args):
 
 
 def main(argv=None):
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    command_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = _build_parser(show_all='--help-all' in command_argv)
+    args = parser.parse_args(command_argv)
     handler = _DISPATCH.get(args.command)
     if handler is None:
         parser.error(f"Unknown command: {args.command}")
     from boltzscan.runlog import CommandLog
 
-    command_argv = list(sys.argv[1:] if argv is None else argv)
     command_log = _command_log_path(args)
     with CommandLog(
         command_log,
         ['boltzscan', *command_argv],
         args,
     ):
+        if args.command in _DEPRECATED:
+            print(f"Deprecated command {args.command}. "
+                  f"boltzscan run --stage prepare writes {_DEPRECATED[args.command]}",
+                  file=sys.stderr)
         handler(args)
 
 

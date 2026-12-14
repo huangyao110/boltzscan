@@ -24,6 +24,7 @@ Follow the existing Python style: 4-space indentation, `snake_case` functions an
 The pytest suite lives under `tests/`. Before submitting changes, run the specific CLI path you changed with small fixture inputs when possible, and at minimum run `python -m compileall boltzscan` to catch syntax/import issues. If adding tests, use `tests/` with `test_<module>.py` naming and document any new `pytest` command in this file or the PR.
 
 - `python -m pytest -q tests` runs the CLI, inference adapter, scoring, and PWM reference regressions.
+- `python -m pytest -q tests/test_dna_query.py` checks database construction, both DNA query modes, ranking, resume, shared alignments and legacy reports without downloading weights.
 - `python -m pytest -q tests/test_refold.py`: verify per-TF top-k selection, CSV schema, incomplete-score handling, and command logging without loading model weights.
 - `python -m pytest -q tests/test_msa.py`: verify MSA reuse, Protenix timeouts and ColabFold failover, archive conversion, and query/alignment validation without network access.
 - `python -m pytest -q tests/test_report.py`: verify HTML, CSV, and log creation for an explicit report output path.

@@ -419,7 +419,7 @@ def _cache_path(output):
     return output.parent.parent / ".sources" / (output.parent.name + ".json")
 
 
-def _fetch_group(queries, server):
+def _fetch_group(queries, server, cache_dir=None):
     """Search once per distinct sequence, respecting user-supplied alignments."""
     key = fingerprint([queries[0].sequence, _service_plan(server), 1])
     results = []
@@ -439,6 +439,12 @@ def _fetch_group(queries, server):
         return results
     # Only share managed hits. Identical sequences may have different user MSAs.
     source = next((path for path, _ in results if _cache_path(path).is_file()), None)
+    shared = Path(cache_dir) / f"{key}.a3m" if cache_dir else None
+    if source is None and shared is not None and shared.is_file():
+        record = read_manifest(shared.with_suffix(".json"))
+        if record.get("sha256") == sha256(shared) and read_a3m_query(shared) == queries[0].sequence:
+            source = shared
+            print(f"MSA {queries[0].record_id}: reuse TF database alignment")
     for query in pending:
         with atomic_path(query.output) as staged:
             if source is None:
@@ -448,11 +454,18 @@ def _fetch_group(queries, server):
         write_manifest(_cache_path(query.output),
                        {"key": key, "sha256": sha256(query.output)})
         results.append((query.output, source is not None))
+        if source is None and shared is not None:
+            try:
+                with atomic_path(shared) as staged:
+                    shutil.copyfile(query.output, staged)
+                write_manifest(shared.with_suffix(".json"), {"sha256": sha256(query.output)})
+            except OSError as exc:
+                print(f"Keeping the run-local MSA. Cannot update the database cache: {exc}")
         source = query.output
     return results
 
 
-def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL, *, record_ids=None):
+def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL, *, record_ids=None, cache_dir=None):
     """Generate one ``<record_id>/0.a3m`` per FASTA record."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -476,7 +489,7 @@ def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER
     errors = []
     with ThreadPoolExecutor(max_workers=min(jobs, len(groups))) as executor:
         futures = {
-            executor.submit(_fetch_group, group, server_url): group[0]
+            executor.submit(_fetch_group, group, server_url, cache_dir): group[0]
             for group in groups.values()
         }
         for future in as_completed(futures):
@@ -501,5 +514,6 @@ def run_msa_files(fasta_files, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER
     )
 
 
-def run_msa(fasta_file, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL, *, record_ids=None):
-    return run_msa_files([fasta_file], output_dir, jobs=jobs, server_url=server_url, record_ids=record_ids)
+def run_msa(fasta_file, output_dir, jobs=1, server_url=DEFAULT_MSA_SERVER_URL, *, record_ids=None, cache_dir=None):
+    return run_msa_files([fasta_file], output_dir, jobs=jobs, server_url=server_url,
+                         record_ids=record_ids, cache_dir=cache_dir)

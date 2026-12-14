@@ -18,14 +18,22 @@ boltzscan doctor --fix
 
 ## Run
 
-Use a protein FASTA for the transcription factors and a DNA FASTA for the promoters. Each promoter's FASTA ID should identify its target gene.
+Rank promoters for a TF, or TFs for a DNA sequence.
 
 ```bash
-boltzscan run --tf TF.fa --promoters promoters.fa --run RUN
+boltzscan run -t TF.fa -p promoters.fa -r targets
+boltzscan run -d DNA.fa -t TFs.fa -r regulators
+boltzscan report -r regulators -d GeneA
 ```
 
-The ranked promoter hits are in **`RUN/results/full_promoter_level_ipsae.csv.gz`**.
+To reuse a species TF database, build it once from a proteome.
 
-For NVIDIA GPUs with colabfold-cuda installed, add `-sk` (`--speed_kernel`). It supports `esmfold2`, `boltz2`, and `opendde_v2`. [CUDA setup](docs/usage.md#native-cuda-prediction)
+```bash
+boltzscan build-tfdb -f proteins.fa -o rose
+boltzscan run -d DNA.fa -t rose -r screen
+```
 
-Use `boltzscan run --help` for all run options. [Usage guide](docs/usage.md) · [PWM sources and licenses](experiments/pwm_reference/SOURCES.md)
+Rankings are in `RUN/results/`. DNA queries produce `dna_tf_ranking.csv.gz`.
+Add `-sk` for [CUDA acceleration](docs/usage.md#native-cuda-prediction).
+
+[Usage guide](docs/usage.md) · [PWM sources and licenses](experiments/pwm_reference/SOURCES.md)

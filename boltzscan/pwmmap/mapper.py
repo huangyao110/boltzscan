@@ -60,7 +60,7 @@ def map_species(species_fasta, out_dir, refs_dir=None, domtbl=None,
     dbd.write_dbd_fasta(recs, sp_dbd_fa)
     n_species_tfs = len({r.tf_id for r in recs})
 
-    hits = _blast(sp_dbd_fa, store, bp, mk, cpu, min_cov, out_dir)
+    hits = _blast(sp_dbd_fa, store, bp, mk, cpu, min_cov, out_dir) if recs else []
 
     # per TF: motif (or its cluster representative) -> best (pct_id, ref row)
     tf_motif = defaultdict(dict)

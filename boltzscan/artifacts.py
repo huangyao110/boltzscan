@@ -7,6 +7,18 @@ from pathlib import Path
 import tempfile
 
 
+def archive_outputs(run, paths):
+    """Move superseded generated outputs aside, never delete user files."""
+    existing = [p for p in paths if p.exists() or p.is_symlink()]
+    if existing:
+        history = run / '.history'
+        history.mkdir(exist_ok=True)
+        destination = Path(tempfile.mkdtemp(dir=history, prefix='previous-'))
+        print(f'Inputs changed. Preserving previous outputs in {destination}')
+        for path in existing:
+            path.rename(destination / path.name)
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -53,7 +65,7 @@ def read_table(path, **kwargs):
     """Preserve FASTA identifiers and sequences such as 001, NA and NULL."""
     import pandas as pd
 
-    fields = ("sequence_name", "motif_id", "tf_name", "species_tf", "ref_id", "TF", "TG",
+    fields = ("gene_id", "family", "dna_id", "sequence_name", "motif_id", "tf_name", "species_tf", "ref_id", "TF", "TG",
               "model_id", "candidate_id", "tf_seq", "canonical_dsdna", "extracted_motif_seq")
     return pd.read_csv(path, dtype=dict.fromkeys(fields, str), keep_default_na=False,
                        na_values=[""], **kwargs)

@@ -126,6 +126,9 @@ def build_promoter_candidates_from_fimo(
     pvalue_thresh=1e-5,
     overlap_thresh=0.0,
     dna_flank=5,
+    *,
+    keep_positions=False,
+    pwm2tf=None,
 ):
     """Build the biological, promoter-level TF--DNA candidate table.
 
@@ -150,9 +153,9 @@ def build_promoter_candidates_from_fimo(
 
     promoter_seqs = _read_fasta_to_str(promoter_fasta)
     pep_seqs = _read_fasta_to_str(tf_fasta)
-    with open(tf2pwms_path) as handle:
-        tf2pwms = json.load(handle)
-    pwm2tf = _invert_tf2pwms(tf2pwms)
+    if pwm2tf is None:
+        with open(tf2pwms_path) as handle:
+            pwm2tf = _invert_tf2pwms(json.load(handle))
 
     fimo_df['motif_id'] = fimo_df['motif_id'].astype(str)
     fimo_df['promoter_seq'] = fimo_df['sequence_name'].map(promoter_seqs)
@@ -178,6 +181,7 @@ def build_promoter_candidates_from_fimo(
         fimo_df,
         overlap_threshold=overlap_thresh,
         extend_range=dna_flank,
+        keep_positions=keep_positions,
     ).copy()
     print(f'Hits after promoter-level redundancy filtering: {fimo_df.shape[0]}')
     if fimo_df.empty:

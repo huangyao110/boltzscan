@@ -54,6 +54,10 @@ class FimoScanSummary:
     pwm_clustered: bool
 
 
+class NoMotifHits(ValueError):
+    """The scan completed successfully with no motif support."""
+
+
 class _FimoScanner:
     """Official MEME Suite FIMO adapter for the three-table scan workflow."""
 
@@ -210,7 +214,7 @@ class _FimoScanner:
             hits = self._read_fimo_tsv(fimo_tsv)
 
         if hits.empty:
-            raise ValueError(
+            raise NoMotifHits(
                 "FIMO found no hits; check the p-value threshold, motif files, "
                 "and promoter sequences"
             )
@@ -290,6 +294,9 @@ def run_fimo_scan(
     dna_flank=5,
     no_pwm_cluster=False,
     reuse=False,
+    *,
+    keep_positions=False,
+    pwm2tf=None,
 ):
     """Scan promoters and write exactly the three public FIMO CSV levels."""
     from boltzscan.utils.boltz_input import (
@@ -323,6 +330,8 @@ def run_fimo_scan(
         'max_scores': _MAX_STORED_SCORES, 'clustered': pwm_clustered,
     }
     filters = {'flank': dna_flank, 'overlap': overlap_thresh}
+    if keep_positions:
+        filters['keep_positions'] = True
     stored = read_manifest(cache) if reuse else {}
     if (stored.get('inputs') == inputs and raw_path.is_file()
             and stored.get('raw') == sha256(raw_path)):
@@ -361,6 +370,8 @@ def run_fimo_scan(
         pvalue_thresh=pvalue_thresh,
         overlap_thresh=overlap_thresh,
         dna_flank=dna_flank,
+        keep_positions=keep_positions,
+        pwm2tf=pwm2tf,
     )
     promoter_candidates, model_inputs, _ = collapse_model_inputs(promoter_candidates)
 

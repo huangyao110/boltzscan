@@ -2,7 +2,7 @@
 import numpy as np
 
 
-def filter_fimo_by_seq_and_overlap(df, overlap_threshold=0.0, extend_range=5):
+def filter_fimo_by_seq_and_overlap(df, overlap_threshold=0.0, extend_range=5, *, keep_positions=False):
     """Deduplicate FIMO hits while preserving distinct motif core sites.
 
     MEME Suite FIMO reports 1-based, inclusive coordinates. ``real_start``
@@ -43,11 +43,14 @@ def filter_fimo_by_seq_and_overlap(df, overlap_threshold=0.0, extend_range=5):
     )
     print(f"原始数据行数: {len(df)}")
 
-    # Same promoter, TF, and DNA bait is one structural/Y1H input.
+    # DNA queries preserve repeated sites at distinct coordinates. Their
+    # canonical duplexes can still share a single structure downstream.
     data['tf_name'] = data['tf_name'].fillna('Unknown_TF')
     before_seq_filter = len(data)
     data = data.drop_duplicates(
-        subset=['sequence_name', 'tf_name', 'extracted_motif_seq'],
+        subset=['sequence_name', 'tf_name'] + (
+            ['_core_start', '_core_stop'] if keep_positions else ['extracted_motif_seq']
+        ),
         keep='first',
     )
     print(f"剔除相同序列内容后: {len(data)} (减少 {before_seq_filter - len(data)})")

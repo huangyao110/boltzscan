@@ -19,7 +19,7 @@ import shutil
 from types import SimpleNamespace
 
 from boltzscan.artifacts import (
-    atomic_path, files_digest, fingerprint, read_manifest, read_table, sha256, write_manifest,
+    archive_outputs, atomic_path, files_digest, fingerprint, read_manifest, read_table, sha256, write_manifest,
 )
 
 from boltzscan.predict.runners import PREDICTION_MODELS, native_prediction_prefix, prediction_root_name
@@ -49,9 +49,12 @@ def _selected_stages(stage):
     return ('prepare', 'predict', 'score') if stage == 'all' else (stage,)
 
 
-def _write_run_config(out_dir, *, model, crop, seed):
+def _write_run_config(out_dir, *, model, crop, seed, query=None):
     path = Path(out_dir) / _RUN_CONFIG
-    write_manifest(path, {'schema_version': 1, 'model': model, 'crop': crop, 'seed': seed})
+    config = {'schema_version': 1, 'model': model, 'crop': crop, 'seed': seed}
+    if query:
+        config['dna_query'] = query
+    write_manifest(path, config)
     return path
 
 
@@ -89,18 +92,6 @@ def _refuse_existing(path, label, reuse):
         )
 
 
-def _archive(run, paths):
-    """Move superseded generated outputs aside, never delete user files."""
-    existing = [p for p in paths if p.exists() or p.is_symlink()]
-    if existing:
-        history = run / '.history'
-        history.mkdir(exist_ok=True)
-        destination = Path(tempfile.mkdtemp(dir=history, prefix='previous-'))
-        print(f'Inputs changed. Preserving previous outputs in {destination}')
-        for path in existing:
-            path.rename(destination / path.name)
-
-
 def _pwm_key(refs, tf_fasta, pfam, exclusions, clustered):
     from boltzscan.pwmmap.pfam import resolve_runtime_pfam
 
@@ -129,6 +120,8 @@ def _refresh_inputs(run, scan, table, crop, requires_msa):
     msa = files_digest(run / 'msa', '*/0.a3m') if requires_msa else None
     key = fingerprint([crop, table[columns].sort_values('model_id').to_dict('records'), msa])
     mapping = sha256(scan.promoter_level)
+    query_file = run / 'scan/dna_queries.json'
+    query_digest = sha256(query_file) if query_file.exists() else None
     arm = 'interface' if crop is not None else 'full'
     verified = (previous.get('model_inputs') == key and previous.get('yaml') is not None
                 and previous['yaml'] == files_digest(run / 'inputs' / arm, '*.yaml'))
@@ -139,13 +132,14 @@ def _refresh_inputs(run, scan, table, crop, requires_msa):
             for arm in ('full', 'interface', f'crop{crop}'):
                 name = native_prediction_prefix(model) + arm
                 paths.update((run / name, run / f'.{name}.pending'))
-        _archive(run, paths)
+        archive_outputs(run, paths)
     elif not verified and previous.get('yaml'):
         # Restore the generated inputs from the verified table on --resume.
-        _archive(run, [run / 'inputs' / arm])
-    if previous.get('mapping') != mapping or previous.get('model_inputs') != key:
-        _archive(run, [run / 'results', run / 'reports', run / 'scores'])
-    return manifest, {'model_inputs': key, 'mapping': mapping, 'msa': msa,
+        archive_outputs(run, [run / 'inputs' / arm])
+    if (previous.get('mapping') != mapping or previous.get('model_inputs') != key
+            or previous.get('queries') != query_digest):
+        archive_outputs(run, [run / 'results', run / 'reports', run / 'scores'])
+    return manifest, {'model_inputs': key, 'mapping': mapping, 'msa': msa, 'queries': query_digest,
                       'yaml': previous['yaml'] if verified else None}
 
 
@@ -159,6 +153,7 @@ def _resolve_pwm_inputs(
     cpu,
     reuse,
     pfam=None,
+    domtbl=None,
 ):
     """Map the run TFs and return its motif, mapping, and DBD paths."""
     from boltzscan.pwmmap.mapper import map_species
@@ -176,7 +171,7 @@ def _resolve_pwm_inputs(
                 and (pwm_dir / 'pwm_mapping.json').is_file()
                 and previous.get('outputs') == _pwm_outputs(pwm_dir)):
             return pwm_dir / 'meme', mapping_json, pwm_dir / 'pfam.domtbl'
-        _archive(out_dir, [pwm_dir, out_dir / 'refs_loso'])
+        archive_outputs(out_dir, [pwm_dir, out_dir / 'refs_loso'])
     if exclude_species:
         from boltzscan.pwmmap.leaveout import create_reference_subset
 
@@ -211,7 +206,7 @@ def _resolve_pwm_inputs(
         species_fasta=tf_fasta,
         out_dir=pwm_dir,
         refs_dir=refs_for_mapping,
-        domtbl=None,
+        domtbl=domtbl,
         pfam=pfam,
         cpu=cpu,
         collapse_clusters=collapse_clusters,
@@ -239,6 +234,9 @@ def _run_prepare_stage(
     model,
     reuse,
     pfam=None,
+    reverse=False,
+    db=None,
+    all_tfs=False,
 ):
     """Map PWMs, scan promoters, and materialize model inputs."""
     from boltzscan.fimocistarget.runner import run_fimo_scan
@@ -265,16 +263,23 @@ def _run_prepare_stage(
             reuse=reuse,
         ),
     ):
-        motif_dir, tf2pwms_path, _resolved_domtbl = _resolve_pwm_inputs(
-            tf_fasta=tf_fasta,
-            out_dir=out_dir,
-            refs=refs,
-            exclude_species=exclude_species,
-            collapse_clusters=collapse_clusters,
-            cpu=cpu,
-            reuse=reuse,
-            pfam=pfam,
-        )
+        if db:
+            from boltzscan.dnatf import database_mapping
+
+            motif_dir, tf2pwms_path, _resolved_domtbl = database_mapping(db, out_dir)
+        elif all_tfs:
+            motif_dir = tf2pwms_path = _resolved_domtbl = None
+        else:
+            motif_dir, tf2pwms_path, _resolved_domtbl = _resolve_pwm_inputs(
+                tf_fasta=tf_fasta,
+                out_dir=out_dir,
+                refs=refs,
+                exclude_species=exclude_species,
+                collapse_clusters=collapse_clusters,
+                cpu=cpu,
+                reuse=reuse,
+                pfam=pfam,
+            )
 
     scan_dir = out_dir / 'scan'
     if not reuse:
@@ -294,7 +299,7 @@ def _run_prepare_stage(
             reuse=reuse,
         ),
     ):
-        scan_summary = run_fimo_scan(
+        options = dict(
             target_fasta=promoters,
             motif_dir=motif_dir,
             tf2pwms_path=tf2pwms_path,
@@ -307,9 +312,21 @@ def _run_prepare_stage(
             reuse=reuse,
         )
 
+        if reverse:
+            from boltzscan.dnatf import scan_dna
+
+            scan_summary = scan_dna(db=db, all_tfs=all_tfs, domtbl=_resolved_domtbl, **options)
+        else:
+            scan_summary = run_fimo_scan(**options)
+
     from boltzscan.predict.runners import model_requires_msa
 
     model_inputs = read_table(scan_summary.model_level)
+    selected = model_inputs.drop_duplicates('tf_name')
+    with atomic_path(scan_dir / 'candidate_tfs.fasta') as path:
+        with path.open('w') as handle:
+            for tf in selected.itertuples(index=False):
+                handle.write(f'>{tf.tf_name}\n{tf.tf_seq}\n')
     msa_dir = out_dir / 'msa'
     requires_msa = model_requires_msa(model)
     if requires_msa:
@@ -330,6 +347,7 @@ def _run_prepare_stage(
                 msa_dir,
                 server_url=DEFAULT_MSA_SERVER_URL,
                 record_ids=set(model_inputs['tf_name']),
+                **({'cache_dir': db.root / 'msa'} if db else {}),
             )
             print(
                 f"MSA: requested={msa_summary.requested}, "
@@ -368,10 +386,14 @@ def _run_prepare_stage(
             )
         else:
             write_full_model_inputs(model_inputs, full_input_dir)
-        message = (
-            f"Model inputs: {scan_summary.n_promoter_candidates} promoter candidates -> "
-            f"{scan_summary.n_model_inputs} reusable TF+dsDNA predictions"
-        )
+        if reverse:
+            message = (f"Candidate TFs: {len(selected)} • TF–DNA intervals: "
+                       f"{scan_summary.n_promoter_candidates} • Structures: {scan_summary.n_model_inputs}")
+        else:
+            message = (
+                f"Model inputs: {scan_summary.n_promoter_candidates} promoter candidates -> "
+                f"{scan_summary.n_model_inputs} reusable TF+dsDNA predictions"
+            )
         if crop is not None:
             message += f"; {len(list(full_input_dir.glob('*.yaml')))} full interface localizer(s)"
         print(message)
@@ -582,7 +604,10 @@ def _run_score_stage_impl(*, out_dir, processes, model, directories, require_map
 def _score_tables(results_dir, directories, model_inputs_path, mapping_path, processes):
     from boltzscan.utils.ipsae_score import print_ipsae_warnings, score_ipsae_table
 
+    from boltzscan.dna_ranking import query_metadata, rank_dna
+
     mapping = read_table(mapping_path) if mapping_path.is_file() else None
+    queries = query_metadata(mapping_path.parent.parent, legacy_families=False)
     for arm, prediction_dir in directories.items():
         model_score_path = results_dir / f'{arm}_model_input_ipsae.csv.gz'
         summary = score_ipsae_table(
@@ -620,6 +645,11 @@ def _score_tables(results_dir, directories, model_inputs_path, mapping_path, pro
             na_position='last',
             kind='mergesort',
         )
+        if queries:
+            promoter_scores['family'] = promoter_scores.tf_name.map(queries['families']).fillna('Unknown')
+            tables = rank_dna(promoter_scores, queries)
+            tables.write(results_dir, prefix='' if len(directories) == 1 else f'{arm}_')
+            print(f"Ranked {len(tables.tfs)} DNA–TF pairs across {len(tables.summary)} DNA records")
         promoter_score_path = results_dir / f'{arm}_promoter_level_ipsae.csv.gz'
         promoter_scores.to_csv(promoter_score_path, index=False, compression={"method": "gzip", "mtime": 0})
         print(f"{len(promoter_scores)} promoter candidates written -> {promoter_score_path.name}")
@@ -644,9 +674,12 @@ def _run_score_stage(*, out_dir, crop, processes, model='esmfold2'):
 
 def run_tf_dna_workflow(
     *,
-    tf_fasta,
-    promoters,
+    tf_fasta=None,
+    promoters=None,
     out_dir,
+    dna=None,
+    tfdb=None,
+    all_tfs=False,
     refs=None,
     pfam=None,
     exclude_species=(),
@@ -663,13 +696,14 @@ def run_tf_dna_workflow(
 ):
     """Run requested parts of the concise TF--DNA workflow.
 
-    ``prepare`` always includes PWM transfer + FIMO because those steps define
-    the candidate universe.  ``predict`` and ``score`` intentionally consume
+    Preparation selects motif sites or fixed DNA fragments. Later stages consume
     existing inputs/results when requested alone, making it safe to inspect
     the candidate tables before submitting GPU work.
     """
     out_dir = Path(out_dir)
     stages = _selected_stages(stage)
+    if stage == 'all' and reuse and not any((tf_fasta, promoters, dna, tfdb)):
+        stages = ('predict', 'score')
     out_dir.mkdir(parents=True, exist_ok=True)
     model, crop, seed, backend_changed = _resolve_run_settings(
         out_dir,
@@ -680,17 +714,43 @@ def run_tf_dna_workflow(
         seed=seed,
         speed_kernel=speed_kernel,
     )
+    saved_query = read_run_config(out_dir).get('dna_query') if (reuse or 'prepare' not in stages) else None
+    query = saved_query
+    db = None
     if 'prepare' in stages:
-        if tf_fasta is None:
-            raise ValueError('--tf is required when prepare is selected')
-        if promoters is None:
-            raise ValueError('--promoters is required when prepare is selected')
-        tf_fasta = Path(tf_fasta)
-        promoters = Path(promoters)
+        if bool(tf_fasta) == bool(tfdb):
+            raise ValueError('Supply either --tf TF.fa or --tfdb DATABASE.')
+        if tf_fasta and Path(tf_fasta).expanduser().is_dir():
+            tfdb, tf_fasta = tf_fasta, None
+        if bool(promoters) == bool(dna):
+            raise ValueError('Supply --dna QUERY.fa or --promoters PROMOTERS.fa.')
+        if all_tfs and not dna:
+            raise ValueError('Use --all-tfs with --dna and fixed DNA fragments.')
+        query = None
+        if dna or tfdb:
+            mode = 'all-tfs' if all_tfs else 'motif' if dna else 'promoters'
+            query = {'mode': mode, 'tfdb': str(Path(tfdb).expanduser().resolve()) if tfdb else None}
+        if reuse and (out_dir / _RUN_CONFIG).exists() and saved_query != query:
+            raise ValueError('Query mode or TF database changed. Use a new run directory.')
+        if tfdb:
+            from boltzscan.tfdb import load_tfdb
+
+            if refs or pfam or exclude_species or not collapse_clusters:
+                raise ValueError('Set PWM mapping options when building the TF database.')
+            db = load_tfdb(tfdb)
+            tf_fasta = db.fasta
+            collapse_clusters = db.manifest['pwm_clustered']
+        elif all_tfs and (refs or pfam or exclude_species or not collapse_clusters):
+            raise ValueError('Direct --all-tfs screens use the supplied TFs without PWM mapping.')
+        promoters = dna or promoters
+        tf_fasta = Path(tf_fasta).expanduser()
+        promoters = Path(promoters).expanduser()
         if not tf_fasta.is_file():
             raise FileNotFoundError(f"TF FASTA not found: {tf_fasta}")
         if not promoters.is_file():
-            raise FileNotFoundError(f"Promoter FASTA not found: {promoters}")
+            raise FileNotFoundError(f"DNA FASTA not found: {promoters}")
+    elif dna or tfdb or all_tfs:
+        raise ValueError('Only supply DNA inputs for preparation. Later stages restore them from --run.')
     if crop is not None and crop < 0:
         raise ValueError('--crop must be a non-negative amino-acid flank')
     if dna_flank < 0:
@@ -722,10 +782,13 @@ def run_tf_dna_workflow(
             crop=crop,
             model=model,
             reuse=reuse,
+            reverse=bool(dna),
+            db=db,
+            all_tfs=all_tfs,
         )
         pending.unlink(missing_ok=True)
         if not backend_changed or 'predict' not in stages:
-            config_path = _write_run_config(out_dir, model=model, crop=crop, seed=seed)
+            config_path = _write_run_config(out_dir, model=model, crop=crop, seed=seed, query=query)
             print(f"Run configuration: {config_path}")
     elif pending.exists():
         raise ValueError("Preparation incomplete. Rerun prepare with --resume.")
@@ -733,7 +796,9 @@ def run_tf_dna_workflow(
         prepared = read_manifest(out_dir / '.preparation.json')
         if prepared:
             arm = 'interface' if crop is not None else 'full'
-            if (prepared['yaml'] != files_digest(out_dir / 'inputs' / arm, '*.yaml')
+            queries = out_dir / 'scan/dna_queries.json'
+            if (prepared.get('queries') != (sha256(queries) if queries.is_file() else None)
+                    or prepared['yaml'] != files_digest(out_dir / 'inputs' / arm, '*.yaml')
                     or (prepared.get('msa') and prepared['msa'] != files_digest(out_dir / 'msa', '*/0.a3m'))
                     or prepared['model_table'] != sha256(out_dir / 'scan/filtered_model_scan_level_res.csv')
                     or prepared['mapping'] != sha256(out_dir / 'scan/filtered_promoter_scan_level_res.csv')):
@@ -747,7 +812,7 @@ def run_tf_dna_workflow(
         )
     if 'predict' in stages and backend_changed:
         config_path = _write_run_config(
-            out_dir, model=model, crop=crop, seed=seed
+            out_dir, model=model, crop=crop, seed=seed, query=query
         )
         print(f"Run configuration: {config_path}")
     if 'score' in stages:

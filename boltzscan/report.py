@@ -1,4 +1,4 @@
-"""Self-contained HTML reports for one TF's predicted DNA binding sites."""
+"""Self-contained TF and DNA reports from existing BoltzScan score tables."""
 from __future__ import annotations
 
 import html
@@ -76,18 +76,21 @@ def _logo_svg(sequences: list[str], width: int = 900, height: int = 210) -> str:
 
 
 def _score_table(results: Path, arm: str) -> tuple[Path, str]:
+    # Older runs used uncompressed CSV. Prefer the compressed table for each arm.
+    candidates = {}
+    for suffix in ("_promoter_level_ipsae.csv", "_promoter_level_ipsae.csv.gz"):
+        for path in results.glob("*" + suffix):
+            candidates[path.name.removesuffix(suffix)] = path
     if arm != "auto":
-        path = results / f"{arm}_promoter_level_ipsae.csv.gz"
-        if not path.is_file():
-            raise FileNotFoundError(f"Promoter-level score table not found: {path}")
-        return path, arm
-    candidates = sorted(results.glob("*_promoter_level_ipsae.csv.gz"))
+        if arm not in candidates:
+            raise FileNotFoundError(f"Promoter-level score table not found for {arm} under {results}")
+        return candidates[arm], arm
     if not candidates:
         raise FileNotFoundError(f"No promoter-level score table found under {results}")
     if len(candidates) > 1:
         raise ValueError("Multiple score tables. Select one with --arm.")
-    path = candidates[0]
-    return path, path.name.removesuffix("_promoter_level_ipsae.csv.gz")
+    name, path = next(iter(candidates.items()))
+    return path, name
 
 
 def _read_promoter_metadata(path: str | Path) -> pd.DataFrame:
@@ -149,18 +152,7 @@ def _add_pwm_provenance(rows: pd.DataFrame, run: Path) -> pd.DataFrame:
     return rows.merge(provenance, on=keys, how="left", validate="many_to_one")
 
 
-def write_tf_report(
-    run_dir: str | Path,
-    tf: str,
-    output: str | Path | None = None,
-    *,
-    arm: str = "auto",
-    model: str | None = None,
-    speed_kernel: bool | None = False,
-    promoters: str | Path | None = None,
-) -> Path:
-    """Write an HTML report and companion CSV for one TF in a completed run."""
-    run = Path(run_dir)
+def _report_source(run, model, speed_kernel, arm):
     if (run / ".preparing").exists():
         raise ValueError("Preparation incomplete. Rerun prepare with --resume.")
     results = run / "results"
@@ -185,6 +177,22 @@ def write_tf_report(
     source, selected_arm = _score_table(results, arm)
     if expected_hashes and expected_hashes.get(source.name) != sha256(source):
         raise ValueError(f"Score table changed: {source}. Rerun scoring before generating a report.")
+    return source, selected_arm, model
+
+
+def write_tf_report(
+    run_dir: str | Path,
+    tf: str,
+    output: str | Path | None = None,
+    *,
+    arm: str = "auto",
+    model: str | None = None,
+    speed_kernel: bool | None = False,
+    promoters: str | Path | None = None,
+) -> Path:
+    """Write an HTML report and companion CSV for one TF in a completed run."""
+    run = Path(run_dir)
+    source, selected_arm, model = _report_source(run, model, speed_kernel, arm)
     table = read_table(source)
     if "tf_name" not in table.columns:
         raise ValueError(f"Score table has no tf_name column: {source}")
@@ -232,4 +240,133 @@ def write_tf_report(
 <h2>Binding sites</h2><p class="note">{html.escape(coordinate_note)} Rows are ordered by ipSAE, then FIMO p-value.</p><div class="table-wrap">{body}</div>
 </main></body></html>"""
     out.write_text(doc, encoding="utf-8")
+    return out
+
+
+def _position_plot(sites, length):
+    """Show the top TF at each retained interval, with a tool tip for exact coordinates."""
+    if sites.empty:
+        return "<p>No retained motif sites in this DNA record.</p>"
+    if sites.query_mode.iloc[0] == "all-tfs":
+        return "<p>All TFs were scored against the complete fragment. The span is the input, not a localized binding site.</p>"
+    end = int(length or sites.stop.max())
+    ticks = []
+    for row in sites[sites.site_rank == 1].itertuples():
+        left = 100 * (row.start - 1) / end
+        width = 100 * (row.stop - row.start + 1) / end
+        description = html.escape(f"{row.start}–{row.stop} · {row.tf_name} · ipSAE {row.ipsae:.4f}")
+        ticks.append(f'<span title="{description}" style="left:{left:.4f}%;width:{width:.4f}%"></span>')
+    label = f"{end:,} bp" if length else f"{end:,} bp (last reported site)"
+    return (f'<div class="track">{"".join(ticks)}</div><div class="axis"><span>1</span>'
+            f'<span>{label}</span></div>')
+
+
+def _dna_table(frame, columns, heading):
+    columns = [c for c in columns if c in frame]
+    formats = {key: "{:.3g}".format for key in columns if key.endswith("pvalue")}
+    table = frame[columns].rename(columns=lambda k: k.replace("_", " "))
+    body = table.to_html(index=False, border=0, na_rep="–", escape=True,
+                         formatters={k.replace("_", " "): v for k, v in formats.items()})
+    return f'<section><h2>{heading}</h2><div class="scroll">{body}</div></section>'
+
+
+def write_dna_report(run_dir, dna=None, output=None, *, arm="auto", model=None,
+                     speed_kernel=False, promoters=None):
+    """Rank existing promoter scores, including historical runs without a TF database."""
+    from boltzscan.artifacts import atomic_path
+    from boltzscan.dna_ranking import query_metadata, rank_dna
+
+    run = Path(run_dir)
+    source, arm, model = _report_source(run, model, speed_kernel, arm)
+    rows = read_table(source)
+    meta = query_metadata(run)
+    lengths = meta.get("lengths", {})
+    if dna is not None:
+        if "sequence_name" not in rows:
+            raise ValueError(f"Missing sequence_name in {source}")
+        rows = rows[rows.sequence_name == dna].copy()
+        if rows.empty and dna not in lengths:
+            raise ValueError(f"DNA {dna!r} was not found in {source}")
+        if lengths:
+            meta = {**meta, "lengths": {dna: lengths[dna]}}
+    if promoters is not None:
+        rows = _add_genomic_coordinates(rows, promoters)
+    ranks = rank_dna(rows, meta)
+    suffix = f"_{model}" if model else ""
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", dna or "").strip("._") or "overview"
+    out = Path(output) if output else run / "reports" / f"dna_{name}_{arm}{suffix}.html"
+    if out.suffix.lower() not in {".html", ".htm"}:
+        raise ValueError("Use an .html file for the report output")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    links = []
+    if dna is None:
+        title = "DNA overview"
+        directory = out.with_suffix("")
+        ranks.write(directory)
+        for filename, label in (("dna_tf_ranking.csv.gz", "TF ranking"), ("dna_site_ranking.csv.gz", "Sites"),
+                                ("dna_family_ranking.csv.gz", "Families"), ("dna_summary.csv", "Summary")):
+            links.append(f'<a download href="{html.escape(directory.name)}/{filename}">{label}</a>')
+        content = _dna_table(ranks.summary, ranks.summary.columns, "DNA records")
+    else:
+        title = html.escape(dna)
+        csv = out.with_suffix(".csv")
+        with atomic_path(csv) as staged:
+            ranks.tfs.to_csv(staged, index=False)
+        links.append(f'<a download href="{html.escape(csv.name)}">TF ranking · CSV</a>')
+        content = _position_plot(ranks.sites, lengths.get(dna))
+        content += _dna_table(ranks.tfs, [
+            "rank", "tf_name", "family", "best_ipsae", "mean_ipsae", "n_sites",
+            "start", "stop", "motif_id", "site_pvalue", "best_pvalue",
+        ], "Candidate TFs")
+        content += _dna_table(ranks.families, [
+            "rank", "family", "n_tfs", "best_tf", "best_ipsae", "mean_best_ipsae",
+        ], "TF families")
+        content += _dna_table(ranks.sites, [
+            "start", "stop", "site_rank", "tf_name", "family", "ipsae", "strand", "motif_id",
+            "motif_start", "motif_stop", "motif_strand", "pvalue", "extracted_motif_seq",
+            "chrom", "genomic_start", "genomic_end", "model_id",
+        ], "Scored DNA intervals")
+    coverage = (f'{meta["n_eligible_tfs"]:,} of {meta["n_tfs"]:,} TFs eligible'
+                if "n_eligible_tfs" in meta else "Limited to candidates in the original run")
+    if meta.get("mode") == "all-tfs":
+        coverage += " · Motif evidence " + html.escape(meta.get("motif_evidence", "unknown"))
+    count = len(ranks.summary)
+    total = f"{count:,} DNA record{'s' if count != 1 else ''}"
+    pair_count = len(ranks.tfs)
+    filter_box = ""
+    if pair_count > 12:
+        filter_box = """<label>Filter tables <input id="filter" type="search" placeholder="Enter an ID or family"></label>
+<script>
+document.getElementById("filter").addEventListener("input", function () {
+    const term = this.value.toLowerCase().trim()
+    for (const row of document.querySelectorAll("tbody tr")) {
+        row.hidden = !row.textContent.toLowerCase().includes(term)
+    }
+})
+</script>"""
+    with atomic_path(out) as staged:
+        staged.write_text(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>{title} · BoltzScan</title><style>
+body{{margin:0;background:#f4f6fa;color:#15293a;font:15px/1.5 system-ui,sans-serif}}
+main{{max-width:1300px;margin:auto;padding:clamp(16px,4vw,54px)}}
+header,section{{border-radius:14px;background:white;border:1px solid #dde6eb;padding:22px;margin-bottom:18px}}
+h1{{font-size:clamp(24px,4vw,36px);margin:6px 0;overflow-wrap:anywhere}}h2{{font-size:18px;margin:0 0 14px}}
+small{{color:#146458;font-weight:bold;letter-spacing:1.5px}}p,.axis{{color:#526777}}
+input{{padding:7px;border:1px solid #bbcdd3;border-radius:6px}}label{{display:block;margin:18px 0}}
+nav{{display:flex;flex-wrap:wrap;gap:10px}}a{{color:#fff;background:#136558;padding:7px 13px;border-radius:8px;text-decoration:none}}
+.scroll{{overflow:auto;max-height:65vh}}table{{width:100%;border-collapse:collapse;font-size:13px}}
+td,th{{white-space:nowrap;padding:9px;border-bottom:1px solid #eef2f5;text-align:left;font-variant-numeric:tabular-nums}}
+th{{position:sticky;top:0;background:#e9f2f3}}tr:hover{{background:#f1f8f7}}
+.track{{height:26px;background:#dce7ed;position:relative;border-radius:4px}}
+.track span{{position:absolute;min-width:2px;height:100%;background:#158373}}
+.axis{{display:flex;justify-content:space-between;margin:4px 0 18px;font-size:12px}}
+</style></head><body><main><header><small>BOLTZSCAN &nbsp; / &nbsp; DNA → TFs</small>
+<h1>{title}</h1><p>{total} · {pair_count:,} DNA–TF pair{'s' if pair_count != 1 else ''} · {coverage}</p>
+<p>{html.escape(model or 'legacy')} · {html.escape(arm)} · {html.escape(source.name)}</p>
+<nav>{''.join(links)}</nav></header>{filter_box}{content}
+<p>Each TF is ranked by its highest ipSAE, then the motif p-value at that interval.
+Best p-value covers all retained sites. Coordinates are 1-based and inclusive.
+Predicted interface confidence alone does not establish binding or regulation.</p>
+</main></body></html>""", encoding="utf-8")
     return out

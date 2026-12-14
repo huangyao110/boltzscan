@@ -226,13 +226,96 @@ The [PWM source and reuse notes](../experiments/pwm_reference/SOURCES.md) record
 upstream citations and reuse terms for the expanded release. The footprintDB
 contribution is covered by CC BY-NC-SA 4.0.
 
+## Rank TFs for a DNA sequence
+
+The same `run` command accepts a DNA FASTA with one or more named records.
+Use `-d` to rank TFs for each DNA record or `-p` (`--promoters`) to rank
+promoters for each TF. Both accept `-t` with a TF FASTA or a TF database directory.
+For example, to rank the candidate TFs for each sequence and inspect one ID:
+
+```bash
+boltzscan run -d DNA.fa -t TFs.fa -r screen
+boltzscan report -r screen -d GeneA
+```
+
+For repeated searches, build a portable database once. Use `-f proteins.fa`
+to identify TFs in a proteome, or `-t TFs.fa` to retain every supplied TF.
+The database contains protein sequences, TF families, motif files and both
+directions of the TF–PWM index. Apply `--refs`, `--pfam`, `--exclude-species`
+or `--no-pwm-cluster` at build time. Use a new directory to rebuild.
+
+```bash
+boltzscan build-tfdb -f proteins.fa -o rose
+boltzscan run -d DNA.fa -t rose -r screen --stage prepare
+boltzscan run -r screen --resume
+```
+
+`--dna DNA.fa --tfdb rose` is the explicit form of `-d DNA.fa -t rose`.
+Preparation reports how many TFs are eligible, how many have hits, and
+how many structures will be predicted. Resume with the directory alone
+to predict and score, or repeat the inputs with `--resume` to recheck
+preparation. The selected backend, seed and crop settings are restored.
+Boltz queries cache downloaded alignments under `rose/msa/` by protein
+sequence and service configuration. Each run keeps its own copy.
+
+### Motif sites and complete fragments
+
+Default screening scans the mapped motifs once per input FASTA. A hit
+keeps all linked TFs. Identical windows at distinct positions remain
+distinct sites and can share one structure per TF. DNA records without
+hits are retained in the summary of a mixed query. When the entire scan
+has no hits, preparation stops before prediction.
+
+For a **short, fixed DNA fragment**, explicitly request every TF, including
+those without mapped PWMs. This can require one structure per TF per
+fragment. Review the count with `--stage prepare` before large runs.
+
+```bash
+boltzscan run -d fragments.fa -t rose --all-tfs -r fragments
+```
+
+With a database and FIMO installed, an available motif match is included
+as supporting evidence. If the query contains only A/T or only C/G,
+FIMO has no valid background. Fixed-fragment mode records that condition
+and keeps the full panel. The modeled span is the entire input, even for a
+TF with no motif match. With a TF FASTA, `--all-tfs` bypasses PWM mapping
+and FIMO. TF families without an annotation are labeled `Unknown`.
+
+### Read the results
+
+The main outputs under `RUN/results/` are:
+
+| File | Contents |
+| --- | --- |
+| `dna_tf_ranking.csv.gz` | One row per DNA and TF, with the best and mean ipSAE and the number of scored intervals |
+| `dna_site_ranking.csv.gz` | TFs ranked at each 1-based inclusive DNA interval |
+| `dna_family_ranking.csv.gz` | Families ranked by the best member, with TF counts and mean member scores |
+| `dna_summary.csv` | Query length, coverage, candidate counts and the leading TF per record |
+
+A higher best ipSAE ranks first. Ties use the p-value from that same
+interval and the TF ID. `best_pvalue` is the minimum across all retained
+intervals. More sites give a TF more chances to achieve a high maximum.
+Interface confidence alone cannot establish biological binding or regulation.
+
+To reuse an older run, `boltzscan report -r RUN` reads existing promoter
+scores and exports an HTML overview and all four tables under `RUN/reports/`.
+Use `-d GeneA` (also `--dna-id GeneA`) for a single DNA report or `-t TF1`
+for a TF report. In reports, these values are FASTA **IDs**. Select `--arm`
+or `--model` if several result sets are present. Earlier runs can only
+rank the TFs and sites retained in their original tables.
+
 ## Primary TF–DNA workflow
 
 ### Required inputs
 
-`--tf` is a protein FASTA containing one or more TFs. `--promoters` is a
-promoter FASTA whose record IDs identify the target genes. `--refs` points to
-the reusable reference PWM store.
+```bash
+boltzscan run -t TF.fa -p promoters.fa -r targets
+boltzscan report -r targets -t TF1
+```
+
+Use `-t` (`--tf`) for a TF protein FASTA or a TF database and `-p` (`--promoters`)
+for a promoter FASTA whose record IDs identify the target genes. When using
+a protein FASTA, `--refs` selects the PWM reference store.
 
 For a cross-species evaluation, pass the target species through
 `--exclude-species`. BoltzScan removes that species from the reference store
@@ -326,16 +409,6 @@ directly, pass `--server-url https://api.colabfold.com` to `msa`, or set
 Automatic failover applies only to the public Protenix endpoint; custom servers
 are not redirected to another provider. Use `--jobs` only when concurrent
 server requests are appropriate.
-
-The lower-level `fimo2yaml` command converts the de-duplicated FIMO model table
-to full-length inputs:
-
-```bash
-boltzscan fimo2yaml \
-  --fimo RUN/scan/filtered_model_scan_level_res.csv \
-  --msa-dir RUN/msa \
-  --output RUN/inputs
-```
 
 Interface cropping is a run-aware GPU stage because it must perform one
 full-length inference per TF. The primary `run --crop` workflow invokes it
@@ -551,7 +624,6 @@ boltzscan build-pwm-refs --help    # build the reusable reference store
 boltzscan install-pwm-refs --help  # install a verified prebuilt reference release
 boltzscan map-pwm --help           # transfer reference PWMs to a TF FASTA
 boltzscan fimo-scan --help         # write the three FIMO scan tables
-boltzscan fimo2yaml --help         # model-level FIMO table to full-length YAMLs
 boltzscan find-interface --help    # infer one interface per TF and crop all candidates
 boltzscan predict --help           # predict a directory of prepared YAMLs
 boltzscan refold-topk --help       # refold each TF's top-k model inputs
@@ -573,20 +645,10 @@ If `RUN/scan/filtered_promoter_scan_level_res.csv` is present, it joins each
 model's scores to its promoter hits and writes the promoter-level CSV as well.
 The auxiliary `interface` arm is reserved for crop localization.
 
-`hit2fasta` is an optional subset-export step. It reads the retained
-promoter-level scan table, maps its `motif_id` values back to TF IDs through
-the matching `tf2pwms.json`, and writes only those TF protein records:
+### Command migration
 
-```bash
-boltzscan hit2fasta \
-  --scan-table RUN/scan/filtered_promoter_scan_level_res.csv \
-  --tf2pwms RUN/pwm/tf2pwms.json \
-  --protein-fasta data/genome/sly/tf_proteins.fasta \
-  --output RUN/candidate_tf_proteins.fasta
-```
-
-This is not required by `boltzscan run`, which already carries the TF FASTA
-through the complete workflow. Do not use the model-level scan table here.
-
-These commands are useful for inspecting individual stages, but they do not
-themselves replace the run-level promoter-to-model mapping described above.
+`boltzscan --help` lists the main commands. Use `boltzscan --help-all`
+to discover the advanced tools. The deprecated `hit2fasta` and `fimo2yaml`
+entry points still run existing scripts with a warning. For new runs,
+`--stage prepare` writes `scan/candidate_tfs.fasta` and the required YAML
+files under `inputs/` automatically.
